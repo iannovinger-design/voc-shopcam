@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>About | VOC ShopCam</title>
+  <script src="/static/appearance.js"></script>
+  <link rel="stylesheet" href="/static/shopcam.css">
+</head>
+<body>
+  <header class="site-header"><div class="shell header-inner">
+    <a class="brand" href="/">VOC ShopCam</a>
+    {% include "version.html" %}
+    <a href="/">Back to recordings</a>
+  </div></header>
+  <main class="shell">
+    <div class="page-title"><h1>About ShopCam</h1></div>
+    <section class="panel settings-body">
+      <h2>Installed release</h2>
+      <dl class="usage">
+        <div><dt>Version</dt><dd>{{ release.version }}</dd></div>
+        <div><dt>Build revision</dt><dd><code class="fingerprint">{{ release.build_revision or "Unavailable in this build" }}</code></dd></div>
+        <div><dt>Release channel</dt><dd>{{ release.channel|capitalize }}</dd></div>
+        <div><dt>Developer</dt><dd>Valley Oak Customs</dd></div>
+      </dl>
+      <p><a href="https://valleyoakcustoms.com/">Valley Oak Customs website</a></p>
+      <p><a href="/static/operator-guide.md">Operator documentation</a></p>
+      <p><a href="/static/release-notes.md">Release notes</a></p>
+      <p><a href="/static/third-party-notices.txt">Third-party license notices</a></p>
+    </section>
+  </main>
+</body>
+</html>

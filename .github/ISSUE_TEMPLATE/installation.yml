@@ -1,0 +1,21 @@
+name: Beta installation results
+description: Tell us where the installation went smoothly or stopped
+labels: [installation]
+body:
+  - type: input
+    id: imager
+    attributes:
+      label: Operating system and Raspberry Pi Imager version
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Pi model and camera model
+  - type: textarea
+    id: result
+    attributes:
+      label: Install, Wi-Fi, recording and reboot results
+      description: Include the time to first preview and the wording of any error. Omit passwords and private network information.
+    validations:
+      required: true

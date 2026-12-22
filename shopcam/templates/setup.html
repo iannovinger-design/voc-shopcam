@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="shopcam-token" content="{{ token }}">
+  <title>Initial setup | VOC ShopCam</title>
+  <script src="/static/appearance.js"></script>
+  <link rel="stylesheet" href="/static/shopcam.css">
+  <script defer src="/static/feedback.js"></script>
+  <script defer src="/static/setup.js"></script>
+</head>
+<body>
+  <header class="site-header"><div class="shell header-inner">
+    <a class="brand" href="/setup">VOC ShopCam</a>
+    <span class="muted">{{ release.version }}</span>
+  </div></header>
+  <main class="shell setup-shell">
+    <div class="page-title"><div><h1>Welcome to VOC ShopCam</h1><p class="muted">By Valley Oak Customs</p></div></div>
+    <p class="notice" id="message" role="status">Checking your appliance…</p>
+    <section class="panel settings-body">
+      <h2>1. Check this appliance</h2>
+      <dl class="usage" id="device-status"></dl>
+      <p class="muted">Choose Ethernet or configure Wi-Fi in Raspberry Pi Imager before booting.</p>
+    </section>
+    <section class="panel settings-body">
+      <h2>2. Confirm certificate trust</h2>
+      <p>Verify the public certificate with your private pairing file in the offline Setup Kit. Install the verified certificate before opening this HTTPS page.</p>
+      {% if fingerprint %}<p><code class="fingerprint">{{ fingerprint }}</code></p>
+      <a href="/device/ShopCam-Local-CA.cer" download>Download public CA certificate</a>{% endif %}
+      <p class="muted">On iPhone, install the certificate profile and enable full trust in Certificate Trust Settings.</p>
+    </section>
+    <section class="panel settings-body">
+      <h2>3. Check the camera</h2>
+      <form id="camera-form">
+        <label>USB camera<select id="device"></select></label>
+        <label>Capture mode<select id="mode"></select></label>
+        <button id="apply-camera" class="quiet" disabled>Apply camera settings</button>
+      </form>
+      <p id="camera-status" class="muted"></p>
+      <img id="setup-preview" class="setup-preview" alt="Workshop camera preview" hidden>
+      <div class="row-actions">
+        <button type="button" class="quiet" id="test-start" disabled>Start optional test recording</button>
+        <button type="button" class="quiet" id="test-stop" disabled>Stop test recording</button>
+      </div>
+      <p id="test-status" role="status"></p>
+      <video id="test-video" class="setup-preview" controls playsinline hidden></video>
+    </section>
+    <section class="panel settings-body">
+      <h2>4. Create your administrator account</h2>
+      <form id="setup-form">
+        <label>Device name<input id="hostname" required maxlength="32" autocomplete="off" spellcheck="false"></label>
+        <label>Administrator username<input id="username" value="admin" required maxlength="32" autocomplete="username"></label>
+        <label>One-time setup code<input id="setup-code" type="password" required autocomplete="current-password"></label>
+        <label>New password<input id="new-password" type="password" required minlength="8" autocomplete="new-password"></label>
+        <label>Confirm new password<input id="confirmation" type="password" required autocomplete="new-password"></label>
+        <label class="check"><input id="show-password" type="checkbox"> Show passwords</label>
+        <p class="muted">Use at least 8 characters. Long passphrases are welcome.</p>
+        <button id="finish" class="primary" disabled>Finish setup</button>
+      </form>
+      <p id="finished" hidden>
+        <a id="new-site" href="/">Open ShopCam and sign in with your new account</a>
+        <span id="fallback" hidden> · <a id="fallback-site" href="/">Open by IP address</a></span>
+      </p>
+    </section>
+  </main>
+</body>
+</html>

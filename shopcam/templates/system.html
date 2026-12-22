@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="shopcam-token" content="{{ token }}">
+  <title>System | VOC ShopCam</title>
+  <script src="/static/appearance.js"></script>
+  <link rel="stylesheet" href="/static/shopcam.css">
+  <script defer src="/static/feedback.js"></script>
+  <script defer src="/static/system.js"></script>
+</head>
+<body>
+  <header class="site-header"><div class="shell header-inner">
+    <a class="brand" href="/">VOC ShopCam</a>
+    {% include "version.html" %}
+    <a href="/">Back to recordings</a>
+  </div></header>
+  <main class="shell">
+    <div class="page-title"><h1>System administration</h1></div>
+    <p id="status" class="notice" data-feedback="info" role="status">Connecting to ShopCam…</p>
+    <div class="workspace">
+      <section class="panel settings-body">
+        <h2>Appliance status</h2>
+        <dl class="usage" id="metrics"></dl>
+        <p id="issues"></p>
+        <a href="/api/system/diagnostics" download>Download sanitized diagnostics</a>
+        {% if local_install %}
+        <details id="diagnostic-logs">
+          <summary>Recent system events</summary>
+          <p id="diagnostic-status" role="status"></p>
+          <ul id="diagnostic-events"></ul>
+        </details>
+        {% endif %}
+        {% if local_install %}<p><a href="/system/network">Network Settings</a></p>{% endif %}
+      </section>
+      <section class="panel settings-body">
+        <h2>Maintenance and updates</h2>
+        <p id="availability" class="muted"></p>
+        <div class="row-actions">
+          <button class="quiet" data-action="restart" disabled>Restart ShopCam</button>
+          <button class="quiet" data-action="reboot" disabled>Reboot Pi</button>
+          <button class="quiet" data-action="poweroff" disabled>Shut down</button>
+          <button class="quiet" data-action="password" disabled>Change password</button>
+          {% if local_install %}
+          <button class="quiet" data-action="backup" disabled>Create and verify backup</button>
+          <button class="quiet" data-action="rollback" hidden disabled>Roll back to previous release</button>
+          <button class="quiet" data-action="ssh_setup" hidden disabled>Set up Linux administrator</button>
+          <button class="quiet" data-action="ssh_enable" hidden disabled>Enable SSH</button>
+          <button class="quiet" data-action="ssh_disable" hidden disabled>Disable SSH</button>
+          {% endif %}
+        </div>
+        <p><label>Update channel<select id="channel"><option value="stable">Stable</option><option value="beta">Beta</option></select></label></p>
+        <button class="quiet" id="check" disabled>Check for updates</button>
+        <p id="release"></p>
+        <button class="primary" data-action="install" hidden disabled>Install verified update</button>
+      </section>
+      {% if local_install %}
+      <section class="panel settings-body">
+        <h2>Secure connection</h2>
+        <p id="transport-mode">{{ 'HTTPS enabled' if transport == 'https' else 'Trusted local network. HTTP is unencrypted.' }}</p>
+        <button class="quiet" data-action="enable_https" {% if transport != 'http' %}hidden{% endif %} disabled>Enable HTTPS</button>
+        <div id="secure-onboarding" {% if transport != 'pending' %}hidden{% endif %}>
+          {% if g.secure %}
+          <p>Confirm once your browser trusts this connection. This closes the HTTP interface.</p>
+          <button class="quiet" data-action="confirm_https" disabled>Confirm HTTPS</button>
+          {% else %}
+          <p>Verify the appliance certificate before installing it as a trusted root. Then open HTTPS and sign in to confirm.</p>
+          <a href="/settings/onboarding">Certificate instructions and fingerprint</a>
+          <p><a id="secure-link" href="/">Open HTTPS</a></p>
+          {% endif %}
+        </div>
+        <button class="quiet" id="sign-out" type="button">Sign out</button>
+      </section>
+      {% endif %}
+    </div>
+  </main>
+  <dialog id="approve">
+    <form id="approval-form">
+      <h2 id="approval-title"></h2>
+      <p>Confirm using the current ShopCam password.</p>
+      <label id="ssh-name-label" hidden>Linux username<input id="ssh-name" maxlength="32" autocomplete="off" spellcheck="false"></label>
+      <label>Current password<input id="password" required type="password" autocomplete="current-password"></label>
+      <label id="new-label" hidden>New password<input id="new-password" type="password" autocomplete="new-password"></label>
+      <label id="confirm-label" hidden>Confirm new password<input id="confirm-password" type="password" autocomplete="new-password"></label>
+      <p id="password-guide" class="muted" hidden>Use at least 8 characters. Long passphrases are welcome.</p>
+      <label class="check"><input id="show-passwords" type="checkbox"> Show passwords</label>
+      <p id="approval-error" class="notice" data-feedback="error" role="alert" hidden></p>
+      <div class="row-actions"><button class="quiet" type="button" id="cancel">Cancel</button><button class="quiet">Confirm</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,28 @@
+[Unit]
+Description=ShopCam manual recorder
+Wants=voc-shopcam-camera.service
+After=voc-shopcam-camera.service
+StartLimitIntervalSec=0
+
+[Service]
+User=vocshopcam
+Group=vocshopcam
+WorkingDirectory=/opt/voc-shopcam/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/voc-shopcam/current/.venv/bin/python -m shopcam.web --ffmpeg /opt/voc-shopcam/current/bin/ffmpeg --camera ustreamer --data /var/lib/voc-shopcam --port 8765 --public-ca /opt/voc-shopcam/ShopCam-Local-CA.cer
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+StateDirectory=voc-shopcam
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+PrivateDevices=no
+SupplementaryGroups=video
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

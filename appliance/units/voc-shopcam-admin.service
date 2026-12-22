@@ -1,0 +1,19 @@
+[Unit]
+Description=ShopCam restricted appliance administration
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -E -s /usr/lib/voc-shopcam-admin/daemon.py
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeDirectory=voc-shopcam-admin
+RuntimeDirectoryMode=0755
+StateDirectory=voc-shopcam-admin
+StateDirectoryMode=0755
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

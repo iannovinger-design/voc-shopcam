@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh ShopCam HTTPS names after a LAN address change
+After=network-online.target
+ConditionPathExists=/etc/voc-shopcam/provisioned
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/lib/voc-shopcam-image/gateway-sync.py
+TimeoutStartSec=90

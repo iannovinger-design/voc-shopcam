@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="shopcam-token" content="{{ token }}">
+  <title>Network Settings | VOC ShopCam</title>
+  <script src="/static/appearance.js"></script>
+  <link rel="stylesheet" href="/static/shopcam.css">
+  <script defer src="/static/feedback.js"></script>
+  <script defer src="/static/network.js"></script>
+</head>
+<body>
+  <header class="site-header"><div class="shell header-inner">
+    <a class="brand" href="/">VOC ShopCam</a>
+    {% include "version.html" %}
+    <a href="/system">System</a>
+  </div></header>
+  <main class="shell">
+    <div class="page-title"><h1>Network Settings</h1></div>
+    {% if not encrypted %}
+    <p class="notice" data-feedback="warning">HTTP transmits Wi-Fi passwords without encryption. Use a trusted network, or <a href="/system">enable HTTPS in System</a> before entering a password.</p>
+    {% endif %}
+    <p id="network-message" class="notice" role="status">Checking connections…</p>
+    <div class="workspace">
+      <section class="panel settings-body">
+        <h2>Connections</h2>
+        <dl class="usage" id="connections"></dl>
+        <p id="wireless-link" hidden><a>Open ShopCam over Wi-Fi</a></p>
+        <form id="country-form">
+          <label>Wi-Fi country<select id="country" required>
+            <option value="">Select country</option>
+            {% for code, name in countries %}<option value="{{ code }}">{{ name }}</option>{% endfor %}
+          </select></label>
+          <button class="quiet" disabled>Save country</button>
+        </form>
+      </section>
+      <section class="panel settings-body">
+        <h2>Wi-Fi networks</h2>
+        <p class="muted">Keep Ethernet connected while you set up Wi-Fi. Verify access over the wireless address before unplugging Ethernet.</p>
+        <div class="row-actions">
+          <button class="quiet" id="scan" disabled>Scan for networks</button>
+          <button class="quiet" id="hidden-network" disabled>Join hidden network</button>
+        </div>
+        <ul id="networks"></ul>
+        <form id="join-form" hidden>
+          <label>Network name<input id="ssid" required maxlength="32" autocomplete="off"></label>
+          <label>Security<select id="security">
+            <option value="personal">WPA2/WPA3 Personal</option>
+            <option value="wpa3">WPA3 Personal only</option>
+          </select></label>
+          <label>Wi-Fi password<input id="wifi-password" type="password" required autocomplete="off"></label>
+          <label class="check"><input id="show-wifi-password" type="checkbox"> Show Wi-Fi password</label>
+          <button class="primary" disabled>Connect to Wi-Fi</button>
+        </form>
+        <h2>Saved Wi-Fi networks</h2>
+        <ul id="saved-networks"></ul>
+      </section>
+    </div>
+  </main>
+  <dialog id="network-confirm">
+    <form id="confirm-form">
+      <h2 id="confirm-title">Confirm network change</h2>
+      <p id="confirm-note"></p>
+      <label>Current ShopCam password<input id="admin-password" required type="password" autocomplete="current-password"></label>
+      <div class="row-actions"><button class="quiet" id="cancel" type="button">Cancel</button><button class="primary">Confirm</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

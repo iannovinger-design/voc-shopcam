@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch for ShopCam LAN address changes
+
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

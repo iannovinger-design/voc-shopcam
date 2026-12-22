@@ -1,0 +1,14 @@
+[Unit]
+Description=Initialize device-specific ShopCam identity
+Wants=network-online.target
+After=network-online.target cloud-config.service
+ConditionPathExists=!/etc/voc-shopcam/provisioned
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/lib/voc-shopcam-image/first-boot.sh
+TimeoutStartSec=120
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

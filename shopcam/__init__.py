@@ -1,0 +1,1 @@
+"""ShopCam manual recorder."""

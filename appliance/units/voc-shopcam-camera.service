@@ -1,0 +1,24 @@
+[Unit]
+Description=ShopCam USB camera capture
+StartLimitIntervalSec=0
+
+[Service]
+User=vocshopcam
+Group=vocshopcam
+SupplementaryGroups=video
+EnvironmentFile=/etc/voc-shopcam/camera.env
+WorkingDirectory=/opt/voc-shopcam/current
+ExecStart=/opt/voc-shopcam/current/.venv/bin/python -m shopcam.camera_settings /var/lib/voc-shopcam ${SHOPCAM_DEVICE}
+StateDirectory=voc-shopcam
+StateDirectoryMode=0750
+RuntimeDirectory=voc-shopcam-camera
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=4s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

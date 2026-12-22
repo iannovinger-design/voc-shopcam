@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="shopcam-token" content="{{ token }}">
+  <title>{{ 'Set up ShopCam' if setup else 'Sign in' }} | VOC ShopCam</title>
+  <script src="/static/appearance.js"></script>
+  <link rel="stylesheet" href="/static/shopcam.css">
+  <script defer src="/static/feedback.js"></script>
+  <script defer src="/static/account.js"></script>
+</head>
+<body>
+  <header class="site-header"><div class="shell header-inner">
+    <span class="brand">VOC ShopCam</span>
+    {% include "version.html" %}
+  </div></header>
+  <main class="shell setup-shell">
+    <div class="page-title"><h1>{{ 'Welcome to VOC ShopCam' if setup else 'Sign in to ShopCam' }}</h1></div>
+    {% if not secure %}
+    <p class="notice" data-feedback="warning">Local HTTP is unencrypted. Use ShopCam on a network you trust.{% if setup %} Anyone on this network who reaches the appliance first can create the administrator account.{% endif %}</p>
+    {% endif %}
+    <section class="panel settings-body">
+      <form id="account" data-setup="{{ 'yes' if setup else 'no' }}">
+        <label>Username<input id="username" required maxlength="32" autocomplete="username"></label>
+        <label>Password<input id="password" required type="password" autocomplete="{{ 'new-password' if setup else 'current-password' }}"{% if setup %} minlength="8"{% endif %}></label>
+        {% if setup %}
+        <p class="muted">Use a lowercase username for ShopCam and Linux. These credentials also work for SSH on a fresh installation.</p>
+        <label>Confirm password<input id="confirmation" required type="password" autocomplete="new-password"></label>
+        <p class="muted">Use at least 8 characters. Long passphrases are welcome.</p>
+        {% endif %}
+        <label class="check"><input id="show-password" type="checkbox"> Show password</label>
+        <p id="account-result" class="notice" hidden role="alert"></p>
+        <button class="primary">{{ 'Create administrator' if setup else 'Sign in' }}</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="shopcam-token" content="{{ token }}">
+  <title>{{ page|capitalize }} | ShopCam</title>
+  <script src="/static/appearance.js"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='shopcam.css') }}">
+  {% if page != 'onboarding' %}<script defer src="{{ url_for('static', filename='settings.js') }}"></script>{% endif %}
+</head>
+<body data-page="{{ page }}">
+  <header class="site-header"><div class="shell header-inner">
+    <a class="brand" href="/"><span class="brand-icon" aria-hidden="true"><i></i></span>ShopCam</a>
+    {% include "version.html" %}
+    <a href="/">Back to recordings</a>
+  </div></header>
+  <main class="shell">
+    <div class="page-title"><h1>{{ "Device setup" if page == "onboarding" else page|capitalize + " settings" }}</h1></div>
+    <div id="message" class="notice" role="status" hidden></div>
+    {% if page == 'camera' %}
+    <div class="workspace">
+      <section class="panel">
+        <header class="panel-header"><h2>Live preview</h2><span id="readiness" role="status">Checking camera…</span></header>
+        <div class="viewport"><img id="preview" alt="Live workshop camera" hidden></div>
+      </section>
+      <section class="panel settings-body">
+        <form id="settings-form">
+          <label>USB camera<select id="device"></select></label>
+          <label>Capture format<select id="format"></select></label>
+          <label>Resolution<select id="resolution"></select></label>
+          <label>Camera frame rate<select id="fps"></select></label>
+          <label>Rotation<select id="rotation">
+            <option value="0">0°</option><option value="90">90° clockwise</option>
+            <option value="180">180°</option><option value="270">270° clockwise</option>
+          </select></label>
+          <label class="check"><input id="horizontal" type="checkbox"> Flip horizontally</label>
+          <label class="check"><input id="vertical" type="checkbox"> Flip vertically</label>
+          <p class="muted" id="camera-lock" hidden>Finish the current recording or camera change before applying settings.</p>
+          <button class="primary" id="save" disabled>Apply camera settings</button>
+        </form>
+      </section>
+    </div>
+    {% elif page == 'storage' %}
+    <section class="panel settings-body">
+      <h2>Local storage</h2>
+      <dl class="usage">
+        <div><dt>Total capacity</dt><dd id="total">—</dd></div>
+        <div><dt>Available</dt><dd id="free">—</dd></div>
+        <div><dt>Finished videos</dt><dd id="videos">—</dd></div>
+        <div><dt>Source frames and render work</dt><dd id="sources">—</dd></div>
+        <div><dt>Snapshots</dt><dd id="snapshots">—</dd></div>
+        <div><dt>Interrupted or failed recordings</dt><dd id="interrupted">—</dd></div>
+        <div><dt>Current recording</dt><dd id="active">—</dd></div>
+      </dl>
+      <p class="inline-warning" role="status" id="low" hidden>Storage has reached its reserve. Free space before recording or rendering.</p>
+      <form id="settings-form">
+        <label>Free-space reserve in MiB<input id="reserve" type="number" min="128" max="32768" required></label>
+        <label class="check"><input id="cleanup" type="checkbox"> Remove source frames after successful rendering</label>
+        <label>Delete completed recordings after this many days<input id="retention" type="number" min="0" max="365" required></label>
+        <p class="muted">Enter 0 to keep recordings indefinitely. Retention skips recovered and unfinished takes.</p>
+        <button class="primary" id="save" disabled>Save storage settings</button>
+      </form>
+      <p>Free space by removing source frames from recordings with a verified video. Use the library to delete individual recordings.</p>
+      <button class="quiet" id="clean" type="button">Clean up finished source frames</button>
+    </section>
+    {% else %}
+    <section class="panel settings-body">
+      <h2>Set up another device</h2>
+      {% if local_install %}
+      <p>For optional HTTPS, verify the appliance certificate through a trusted connection before installing it. For the initial trust check, use a direct Ethernet connection or an independently verified fingerprint. The fingerprint displayed over HTTP alone cannot authenticate the appliance.</p>
+      {% else %}
+      <p>On a device that already trusts ShopCam, download the public certificate. Verify its SHA-256 fingerprint against the owner’s setup copy, then transfer the certificate to the new device using an owner-approved method.</p>
+      {% endif %}
+      {% if fingerprint %}
+      <p><a href="/device/ShopCam-Local-CA.cer" download>Download ShopCam public CA certificate</a></p>
+      <p>Certificate SHA-256 <code class="fingerprint">{{ fingerprint }}</code></p>
+      {% else %}
+      {% if local_install %}<p>Enable HTTPS in System Administration to generate the appliance certificate.</p>
+      {% else %}<p>The appliance CA certificate is unavailable here. Ask the owner for the verified setup kit.</p>{% endif %}
+      {% endif %}
+      <p>A new device must complete the trust steps before opening ShopCam in its browser.</p>
+      <h3>Windows</h3>
+      <p>Open the certificate, choose <strong>Install Certificate</strong>, select <strong>Current User</strong>, then place it in <strong>Trusted Root Certification Authorities</strong>. Confirm the security prompt only after verifying the certificate with the owner.</p>
+      <h3>iPhone</h3>
+      <p>Open the transferred certificate. In Settings, open <strong>Profile Downloaded</strong> or <strong>General → VPN &amp; Device Management</strong> and install the profile. In <strong>General → About → Certificate Trust Settings</strong>, enable full trust for the verified ShopCam root.</p>
+      <p>Open the appliance’s HTTPS address, sign in with the credentials provided privately by the owner, and use your browser’s bookmark or Favorites action to save it.</p>
+    </section>
+    {% endif %}
+  </main>
+</body>
+</html>

@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="shopcam-token" content="{{ token }}">
+  <title>ShopCam | Workshop camera</title>
+  <script src="/static/appearance.js"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='shopcam.css') }}">
+  <script defer src="{{ url_for('static', filename='shopcam.js') }}"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="/"><span class="brand-icon" aria-hidden="true"><i></i></span>ShopCam</a>
+      {% include "version.html" %}
+      <span class="connection" id="connection"><i></i><span>Connecting…</span></span>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="page-title">
+      <h1>Workshop camera</h1>
+      <p id="camera-mode" class="muted">Checking camera…</p>
+    </div>
+    <nav class="settings-links" aria-label="ShopCam settings">
+      <a href="/settings/camera">Camera</a>
+      <a href="/settings/storage">Storage</a>
+      <a href="#snapshots-title">Snapshots</a>
+      {% if not local_install %}<a href="/settings/onboarding">Device setup</a>{% endif %}
+      <a href="/system">System</a>
+      <label class="appearance">Appearance
+        <select id="appearance" name="appearance">
+          <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+        </select>
+      </label>
+    </nav>
+    <div id="message" class="notice" role="alert" hidden></div>
+    <div class="workspace">
+      <section class="panel preview-panel" aria-labelledby="preview-title">
+        <header class="panel-header">
+          <h2 id="preview-title">Live preview</h2>
+          <span id="camera-state" class="status"><i></i><span>Checking camera</span></span>
+        </header>
+        <div class="viewport">
+          <img id="preview-image" alt="Live workshop camera" hidden>
+          <p id="preview-message">Waiting for a camera frame…</p>
+        </div>
+        <form id="snapshot-form" class="snapshot-form">
+          <label for="snapshot-name">Snapshot name <span class="muted">(optional)</span></label>
+          <div class="snapshot-controls">
+            <input id="snapshot-name" type="text" maxlength="100" placeholder="Workshop snapshot" autocomplete="off">
+            <button id="take-snapshot" class="quiet" type="submit" disabled>Take snapshot</button>
+          </div>
+        </form>
+      </section>
+      <section class="panel record-panel" aria-labelledby="record-title">
+        <header class="panel-header">
+          <h2 id="record-title">Recording</h2>
+          <span id="record-state" class="status"><i></i><span>Idle</span></span>
+        </header>
+        <div class="record-body">
+          <form id="record-form">
+            <label for="take-name">Recording name</label>
+            <input id="take-name" type="text" maxlength="100" placeholder="Workshop recording" autocomplete="off">
+            <label for="interval">Capture interval</label>
+            <select id="interval">
+              {% for interval in intervals %}<option value="{{ interval }}" {% if interval == 3 %}selected{% endif %}>{{ interval }} second{% if interval != 1 %}s{% endif %}</option>{% endfor %}
+            </select>
+            <label for="playback-rate">Video frame rate</label>
+            <select id="playback-rate">
+              {% for rate in rates %}<option value="{{ rate }}">{{ rate }} fps</option>{% endfor %}
+            </select>
+            <p class="muted" id="playback-speed"></p>
+            <button type="submit" id="start" class="primary" disabled><i></i>Start recording</button>
+          </form>
+          <div id="current-recording" hidden>
+            <div id="active-title" class="active-title"></div>
+            <p class="muted" id="active-speed"></p>
+            <div id="capture-warning" class="inline-warning" role="status" hidden></div>
+            <button type="button" id="stop" class="stop"><i></i>Stop recording</button>
+          </div>
+          <dl class="measurement">
+            <div><dt>Elapsed time</dt><dd id="elapsed">00:00</dd></div>
+            <div><dt>Captured frames</dt><dd id="frames">0</dd></div>
+            <div><dt>Estimated video</dt><dd id="estimate">0.0 s</dd></div>
+          </dl>
+        </div>
+      </section>
+    </div>
+    <section class="panel library-panel" aria-labelledby="library-title">
+      <header class="panel-header library-header">
+        <h2 id="library-title">Recording library</h2>
+        <span id="queue" class="muted" role="status">Render queue idle</span>
+      </header>
+      <div class="library-filters">
+        <label>Search by name<input id="library-search" type="search"></label>
+        <label>Sort by<select id="library-sort">
+          <option value="date">Newest first</option><option value="name">Name</option>
+          <option value="duration">Longest recording</option><option value="size">Largest file</option>
+        </select></label>
+      </div>
+      <div id="library" class="library" aria-live="polite"></div>
+      <p id="empty-library" class="empty">Completed recordings and takes you can recover will appear here.</p>
+    </section>
+    <section class="panel library-panel" aria-labelledby="snapshots-title">
+      <header class="panel-header"><h2 id="snapshots-title">Snapshot library</h2></header>
+      <div id="snapshot-library"></div>
+      <p id="empty-snapshots" class="empty" role="status">Loading snapshots…</p>
+    </section>
+    <footer class="storage-footer">
+      <span class="drive-icon" aria-hidden="true"></span>
+      <span>Local storage</span>
+      <span id="storage-text" class="muted"></span>
+      <meter id="storage-meter" min="0" max="100" value="0" aria-label="Storage used" hidden></meter>
+      <span id="storage-warning" role="status" class="inline-warning" hidden></span>
+    </footer>
+  </main>
+  <dialog id="player" aria-labelledby="clip-title">
+    <div class="player-header"><h2 id="clip-title"></h2><form method="dialog"><button class="quiet">Close</button></form></div>
+    <video id="clip-video" controls playsinline preload="metadata"></video>
+  </dialog>
+  <dialog id="snapshot-player" aria-labelledby="snapshot-title">
+    <div class="player-header"><h2 id="snapshot-title"></h2><form method="dialog"><button class="quiet">Close</button></form></div>
+    <img id="snapshot-image" alt="Saved workshop snapshot">
+  </dialog>
+</body>
+</html>

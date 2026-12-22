@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a ShopCam beta problem
+labels: [bug]
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: ShopCam build from About, Pi model, camera, browser and computer OS
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include camera resolution, frame rate and format if relevant. For network issues, specify Ethernet or Wi-Fi.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: Remove account names, private addresses, passwords and recordings from any attachments.
+    validations:
+      required: true
