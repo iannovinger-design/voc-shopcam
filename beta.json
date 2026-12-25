@@ -1,1 +1,1 @@
-{"version":"0.6.11","channel":"beta","notes":"Public Beta 2 adds two USB cameras, linked time-lapses, persistent camera assignments, and improved backup and rollback.","sha256":"98661bcba228ca3fd9fac9597b72b5452c4308e8bc6eab4288499e7bc25272b8","size":1913089}
+{"version":"0.6.12","channel":"beta","notes":"Public Beta 2 maintenance update: reinstall after rollback and clearer update failure messages.","sha256":"87f8e92c98fd2a5d2f88b67b7fe32de082d68f63558dab228e0ccdd30eafbeb7","size":1913648}
