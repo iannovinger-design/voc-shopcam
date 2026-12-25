@@ -1,12 +1,14 @@
 """Root-owned Linux service with a fixed, authenticated set of appliance operations."""
 import grp
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import socket
 import struct
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -31,6 +33,59 @@ ACCOUNT = re.compile(r"(?m)^([ \t]+)([A-Za-z0-9_.-]+) (\$2[aby]\$[0-9]{2}\$[./A-
 OPENER = build_opener(ProxyHandler({}))
 LOCK = threading.Lock()
 ATTEMPTS = Attempts()
+LOG = logging.getLogger(__name__)
+INSTALLER_FAILURES = {
+    20: "Maintenance could not start. Wait until the recorder is idle and check for another maintenance operation.",
+    21: "Release preparation failed. Check available storage and the system journal before retrying.",
+    22: "Gateway or diagnostic setup failed. Check the system journal before retrying.",
+    23: "Backup could not be completed. Check available storage and the system journal before retrying.",
+    24: "Release activation failed. Check the installed version and service status before retrying.",
+    25: "Service recovery needs attention. Keep the verified backup and check the system journal.",
+}
+
+
+class UpdateFailure(Exception):
+    """A fixed, operator-facing update failure message."""
+
+
+def run_installer(script, action):
+    try:
+        subprocess.run(["/bin/bash", str(script), action], check=True)
+    except subprocess.CalledProcessError as error:
+        LOG.warning("Appliance installer %s failed (status %s)", action, error.returncode)
+        detail = INSTALLER_FAILURES.get(error.returncode,
+                                        "Installer failed. Check the installed version and system journal before retrying.")
+        raise UpdateFailure(detail) from error
+
+
+def install_update(fields):
+    phase = "verify signed release metadata"
+    remedy = "Check the update channel and network, then check for updates again."
+    try:
+        with TemporaryDirectory(dir=STATE) as path:
+            scratch = Path(path)
+            manifest, source, remote = release_manifest(PACKAGE, CONFIG, fields.get("channel"), scratch)
+            if (manifest["sha256"] != fields.get("digest")
+                    or version(manifest["version"]) <= version(CURRENT.read_text().strip())):
+                raise UpdateFailure("The signed release changed or is no longer newer. Check for updates again.")
+            if remote:
+                phase = "download the update archive"
+                remedy = "Check the network connection and available storage before retrying."
+                message("running", "Downloading the signed update package.", "install")
+                name = f"ShopCam-Appliance-{manifest['version']}.tar.gz"
+                fetch_file(remote, source / name, manifest["size"], 120)
+            phase = "verify and stage the update archive"
+            remedy = "Check available storage and check for updates again before retrying."
+            message("running", "Verifying update package and preparing a backup.", "install")
+            package = stage_package(source, manifest, scratch)
+            phase = "start the verified installer"
+            remedy = "Check the installed version and system journal before retrying."
+            run_installer(package / "appliance/shopcam-appliance.sh", "update")
+            phase = "confirm service health"
+            health()
+    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
+        LOG.warning("Update failed during %s (%s)", phase, type(error).__name__)
+        raise UpdateFailure(f"Could not {phase}. {remedy}") from error
 
 
 def run(*args, **options):
@@ -199,23 +254,11 @@ def operate(action, fields, config, matched):
         elif action in ("backup", "rollback"):
             if action == "rollback":
                 local_access.prepare_rollback(fields.get("password"))
-            subprocess.run(["/bin/bash", str(CURRENT.parent / "maintenance/shopcam-appliance.sh"), action], check=True)
+            run_installer(CURRENT.parent / "maintenance/shopcam-appliance.sh", action)
         elif action == "install":
-            with TemporaryDirectory(dir=STATE) as path:
-                scratch = Path(path)
-                manifest, source, remote = release_manifest(PACKAGE, CONFIG, fields.get("channel"), scratch)
-                if (manifest["sha256"] != fields.get("digest")
-                        or version(manifest["version"]) <= version(CURRENT.read_text().strip())):
-                    raise ValueError("Signed release changed or is no longer newer. Check again.")
-                message("running", "Verifying update package and preparing a backup.", action)
-                if remote:
-                    name = f"ShopCam-Appliance-{manifest['version']}.tar.gz"
-                    fetch_file(remote, source / name, manifest["size"], 120)
-                package = stage_package(source, manifest, scratch)
-                subprocess.run(["/bin/bash", str(package / "appliance/shopcam-appliance.sh"), "update"], check=True)
-                health()
+            install_update(fields)
         message("complete", completed, action)
-    except network.NetworkError as error:
+    except (network.NetworkError, UpdateFailure) as error:
         message("failed", str(error), action)
     except ValueError as error:
         # Only intentionally generated status text is exposed.

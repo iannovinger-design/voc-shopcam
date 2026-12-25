@@ -10,8 +10,14 @@ backup_root=/var/backups/voc-shopcam
 backup_active=/run/voc-shopcam-backup-active
 state=/var/lib/voc-shopcam
 services=(voc-shopcam-camera.service voc-shopcam.service voc-shopcam-https.service)
+phase=20
 
-die() { printf 'ShopCam: %s\n' "$*" >&2; exit 1; }
+report_failure() {
+    logger -t voc-shopcam-install -- "Maintenance failed in phase $phase" || true
+}
+
+die() { printf 'ShopCam: %s\n' "$*" >&2; report_failure; exit "$phase"; }
+trap 'report_failure; exit "$phase"' ERR
 verify_host() {
     [[ $(id -u) == 0 ]] || die 'Run the installer from the Pi with sudo.'
     [[ $(dpkg --print-architecture) == arm64 ]] || die 'The appliance release requires arm64.'
@@ -41,7 +47,12 @@ read_version() {
 build_release() {
     version=$(read_version)
     release="$root/releases/$version"
-    [[ ! -e $release ]] || die "Release folder already exists: $release. Preserve it for review before retrying."
+    # A retained or incomplete directory is never trusted as package content.
+    # Build in its final location so venv entry points keep valid paths.
+    if [[ -e $release || -L $release ]]; then
+        release=$(mktemp -d -- "$root/releases/$version.XXXXXXXX")
+        chmod 0755 "$release"
+    fi
     install -d -m 0755 "$root" "$root/releases" "$release"
     cp -r -- "$payload/shopcam" "$release/"
     chmod -R a+rX "$release/shopcam"
@@ -211,16 +222,20 @@ maintenance() {
     require_idle
     case "$operation" in
         update)
+            phase=21
             command -v v4l2-ctl >/dev/null || die 'The existing Pi v4l-utils package is required.'
             build_release
             candidate=$release
+            phase=22
             enable_persistent_diagnostics || die 'Could not enable the persistent diagnostic journal.'
             install_maintenance_gateway || die 'Could not configure the maintenance page.'
             ;;
-        rollback) candidate=$(readlink -f "$root/previous"); test -d "$candidate/units" ;;
+        rollback) phase=24; candidate=$(readlink -f "$root/previous"); test -d "$candidate/units" ;;
     esac
+    phase=23
     begin_backup_window
     write_backup "$operation"
+    phase=24
     if [[ $operation == backup ]]; then
         systemctl start voc-shopcam-camera.service voc-shopcam.service
         wait_camera || die 'Backup verified, but the recorder or camera did not recover.'
@@ -237,6 +252,7 @@ maintenance() {
             ! restart_release_admin; then
             systemctl stop voc-shopcam.service voc-shopcam-camera.service
             if ! switch_release "$previous" || ! wait_camera; then
+                phase=25
                 die 'The prior release was selected but camera recovery requires review. The backup is retained.'
             fi
             die 'Health check failed. The previous release and camera service are active again.'
