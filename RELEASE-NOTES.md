@@ -1,5 +1,12 @@
 # ShopCam releases
 
+## Public Beta 2 maintenance update · 0.6.12
+
+- Fixed reinstall after rollback when a directory for the incoming version is already retained. The installer prepares a fresh copy from the verified package and keeps the rollback target available.
+- Update failure messages identify the failed phase and suggest what to check. Older versions may still show a generic error during the first upgrade.
+
+The physical spare passed signed upgrade, rollback and reinstall with existing recordings and settings retained. The factory image passed clean setup, linked recording and playback, and Wi-Fi-only reboot. [Download 0.6.12](https://github.com/iannovinger-design/voc-shopcam/releases/tag/v0.6.12)
+
 ## Public Beta 2 · 0.6.11
 
 - Preview and record two USB cameras on a Raspberry Pi 4. Start and stop each track independently, or use a linked time-lapse with a common name and capture schedule. Each track exports its own MP4.
@@ -7,7 +14,7 @@
 - Keep recording on the connected camera when the other drops out. Linked exports mark missing slots, and interrupted takes can be recovered after reboot.
 - Follow backup and rollback on a browser maintenance page while ShopCam pauses capture and prevents conflicting actions.
 
-The one-hour linked test saved 3,600 real frames per camera with zero missed slots. Simultaneous recording was tested for one hour. Continuous 24-hour recording has not been qualified. The clean factory image passed offline ARM64 tests, filesystem verification, and fresh-card acceptance. The production-signed update and rollback passed with a private on-device feed. Public-feed verification follows publication.
+The one-hour linked test saved 3,600 real frames per camera with zero missed slots. Simultaneous recording was tested for one hour. Continuous 24-hour recording has not been qualified. The clean factory image passed offline ARM64 tests, filesystem verification, and fresh-card acceptance. The production-signed update and rollback passed with a private on-device feed. The live feed signature and archive were subsequently verified.
 
 See [installation](QUICK-START.md) and [tested hardware and limitations](HARDWARE.md).
 
