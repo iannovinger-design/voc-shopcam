@@ -13,6 +13,7 @@ install -D -m 0755 "$payload/appliance/bin/ffmpeg" "$release/bin/ffmpeg"
 install -d -m 0755 "$release/codec-notices"
 install -m 0644 "$payload/appliance/codec-notices/"* "$release/codec-notices/"
 install -m 0644 "$payload/appliance/VERSION" "$release/VERSION"
+install -m 0644 "$payload/appliance/shopcam-maintenance.caddy" /etc/voc-shopcam/
 install -m 0644 "$payload/appliance/RELEASE.json" "$release/RELEASE.json"
 install -m 0644 "$payload/appliance/units/"*.service "$release/units/"
 python3 -m venv "$release/.venv"
@@ -51,7 +52,7 @@ PY
     fi
 fi
 install -d -m 0755 "$release/maintenance/admin" /etc/systemd/system/voc-shopcam-admin.service.d
-install -m 0644 "$payload/appliance/"{shopcam-appliance.sh,verify-backup.py,VERSION,admin-release.conf} "$release/maintenance/"
+install -m 0644 "$payload/appliance/"{shopcam-appliance.sh,verify-backup.py,VERSION,admin-release.conf,shopcam-maintenance.caddy} "$release/maintenance/"
 install -m 0644 "$payload/appliance/90-voc-shopcam-journal.conf" "$release/maintenance/"
 install -D -m 0644 "$payload/appliance/90-voc-shopcam-journal.conf" /etc/systemd/journald.conf.d/90-voc-shopcam-journal.conf
 install -m 0644 "$payload/appliance/admin/"*.py "$release/maintenance/admin/"

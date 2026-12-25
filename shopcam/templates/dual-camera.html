@@ -1,0 +1,58 @@
+{% macro recording_fields(prefix) %}
+<label for="{{ prefix }}-name">Recording name</label>
+<input id="{{ prefix }}-name" type="text" maxlength="100" placeholder="Workshop recording" autocomplete="off">
+<label for="{{ prefix }}-interval">Capture interval</label>
+<select id="{{ prefix }}-interval">
+  {% for interval in intervals %}<option value="{{ interval }}" {% if interval == 3 %}selected{% endif %}>{{ interval }} second{% if interval != 1 %}s{% endif %}</option>{% endfor %}
+</select>
+<label for="{{ prefix }}-fps">Video frame rate</label>
+<select id="{{ prefix }}-fps">{% for rate in rates %}<option value="{{ rate }}">{{ rate }} fps</option>{% endfor %}</select>
+{% endmacro %}
+<div id="dual-workspace" hidden>
+  <div class="workspace dual-grid">
+    {% for lane in ("primary", "secondary") %}
+    {% set prefix = "dual-" ~ lane %}
+    <section class="panel" aria-labelledby="{{ prefix }}-title">
+      <header class="panel-header">
+        <h2 id="{{ prefix }}-title">{{ "Camera 1" if lane == "primary" else "Camera 2" }}</h2>
+        <span id="{{ prefix }}-status" class="status"><i></i><span>Checking camera</span></span>
+      </header>
+      <div class="viewport">
+        <img id="{{ prefix }}-preview" alt="Live {{ 'Camera 1' if lane == 'primary' else 'Camera 2' }} preview" hidden>
+        <p id="{{ prefix }}-preview-message">Waiting for a camera frame…</p>
+      </div>
+      <div class="record-body">
+        <div class="row-actions">
+          <a class="quiet" href="/settings/camera?camera={{ lane }}">Camera settings</a>
+          <button type="button" class="quiet" id="{{ prefix }}-snapshot">Take snapshot</button>
+        </div>
+        <form id="{{ prefix }}-form">
+          {{ recording_fields(prefix) }}
+          <button type="submit" class="primary" id="{{ prefix }}-start">Start recording</button>
+        </form>
+        <div id="{{ prefix }}-current" hidden>
+          <p id="{{ prefix }}-active-title" class="active-title"></p>
+          <button type="button" class="stop" id="{{ prefix }}-stop">Stop recording</button>
+        </div>
+        <p class="inline-warning" id="{{ prefix }}-error" role="status" hidden></p>
+        <dl class="measurement">
+          <div><dt>Elapsed time</dt><dd id="{{ prefix }}-elapsed">00:00</dd></div>
+          <div><dt>Captured frames</dt><dd id="{{ prefix }}-frames">0</dd></div>
+          <div><dt>Missing slots</dt><dd id="{{ prefix }}-missing">0</dd></div>
+        </dl>
+      </div>
+    </section>
+    {% endfor %}
+  </div>
+  <section class="panel dual-link" aria-labelledby="dual-linked-title">
+    <header class="panel-header"><h2 id="dual-linked-title">Record both cameras</h2></header>
+    <div class="record-body">
+      <form id="dual-linked-form">
+        {{ recording_fields("dual-linked") }}
+        <button type="submit" class="primary" id="dual-linked-start">Start both cameras</button>
+      </form>
+      <button type="button" class="stop" id="dual-linked-stop" hidden>Stop both cameras</button>
+    </div>
+  </section>
+</div>
+

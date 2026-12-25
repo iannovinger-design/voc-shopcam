@@ -3,6 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const token = document.querySelector('meta[name="shopcam-token"]').content;
 const camera = document.body.dataset.page === "camera";
+const cameraQuery = document.body.dataset.cameraId === "secondary" ? "?camera=secondary" : "";
 let loaded = false;
 let busy = false;
 let devices = [];
@@ -55,7 +56,7 @@ async function request(path, data) {
 async function update() {
   try {
     if (camera) {
-      const result = await request("/api/camera");
+      const result = await request(`/api/camera${cameraQuery}`);
       const signature = JSON.stringify(result.devices);
       if (!loaded || signature !== deviceSignature) {
         const profile = result.profile;
@@ -66,6 +67,7 @@ async function update() {
         updateModes(loaded ? selectedMode() :
           { ...profile, resolution: `${profile.width}x${profile.height}` });
         if (!loaded) {
+          if ($("camera-name")) $("camera-name").value = profile.name || "";
           $("rotation").value = profile.rotation || 0;
           $("horizontal").checked = !!profile.horizontal;
           $("vertical").checked = !!profile.vertical;
@@ -124,7 +126,7 @@ $("settings-form").addEventListener("submit", (event) => {
   if (camera) {
     const { format, resolution, fps } = selectedMode();
     const [width, height] = resolution.split("x").map(Number);
-    change("/api/camera", { device: $("device").value, format, width, height, fps,
+    change(`/api/camera${cameraQuery}`, { ...($("camera-name") && { name: $("camera-name").value }), device: $("device").value, format, width, height, fps,
       rotation: Number($("rotation").value), horizontal: $("horizontal").checked,
       vertical: $("vertical").checked }, () => "Camera settings applied.", true);
   } else {
@@ -141,7 +143,7 @@ if (camera) {
   }
   async function updatePreview() {
     try {
-      const result = await fetch("/api/preview.jpg", { signal: AbortSignal.timeout(1700) });
+      const result = await fetch(`/api/preview.jpg${cameraQuery}`, { signal: AbortSignal.timeout(1700) });
       if (!result.ok) throw new Error();
       const previous = preview;
       preview = URL.createObjectURL(await result.blob());

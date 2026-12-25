@@ -1,8 +1,8 @@
 # ShopCam
 
-ShopCam turns a Raspberry Pi 4 and a USB webcam into a browser-operated workshop time-lapse recorder. Preview your work, save JPEG snapshots, and download finished MP4 videos. Capture and rendering run locally on the Pi.
+ShopCam turns a Raspberry Pi 4 and a USB webcam into a browser-operated workshop time-lapse recorder. Preview your work, save JPEG snapshots, and download finished MP4 videos. ShopCam operates locally without a cloud account or subscription. Capture and rendering run on the Pi.
 
-**[Get Public Beta 1](https://github.com/iannovinger-design/voc-shopcam/releases/tag/public-beta-1)** · [Install ShopCam](QUICK-START.md) · [Supported hardware](HARDWARE.md) · [Release notes](RELEASE-NOTES.md) · [Report a problem](https://github.com/iannovinger-design/voc-shopcam/issues/new?template=bug.yml)
+**[Get Public Beta 2](https://github.com/iannovinger-design/voc-shopcam/releases/tag/public-beta-2)** | [Public Beta 1](https://github.com/iannovinger-design/voc-shopcam/releases/tag/public-beta-1)** · [Install ShopCam](QUICK-START.md) · [Supported hardware](HARDWARE.md) · [Release notes](RELEASE-NOTES.md) · [Report a problem](https://github.com/iannovinger-design/voc-shopcam/issues/new?template=bug.yml)
 
 ![ShopCam dashboard showing live preview and recording controls](screenshots/beta-dashboard.png)
 
@@ -17,6 +17,12 @@ Use Raspberry Pi Imager to write the single ShopCam image to a spare microSD car
 - View one USB camera at a time, save native-resolution JPEG snapshots, and record workshop time-lapses.
 - Render and play MP4 recordings locally, including with internet access disconnected. The Pi 4 hardware encoder handles H.264 rendering.
 - Use the Logitech QuickCam Pro 9000 or the tested 8MP USB camera. See the [hardware notes](HARDWARE.md) for tested modes and limitations. Ribbon-connected CSI cameras are outside this beta.
+
+## Public Beta 2
+
+ShopCam 0.6.11 adds two simultaneous USB previews and independent recording controls. Linked time-lapses share a schedule and produce a separate MP4 for each camera. ShopCam restores saved assignments and settings for the tested cameras, keeps the other track recording when one camera disconnects, and recovers interrupted takes after reboot. Backup and rollback now show a maintenance page while capture is paused.
+
+Public Beta 1 remains available. See the [candidate release notes](RELEASE-NOTES.md#public-beta-2--0611) for qualification details and the [installation guide](QUICK-START.md) for the supported install path.
 
 ## Help improve ShopCam
 

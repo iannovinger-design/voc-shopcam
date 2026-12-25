@@ -8,6 +8,7 @@
 }
 
 (shopcam_local_proxy) {
+    import /etc/voc-shopcam/shopcam-maintenance.caddy
     header {
         -Server
         Cache-Control "no-store"

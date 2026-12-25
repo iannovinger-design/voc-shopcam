@@ -16,12 +16,12 @@ from flask import Flask, Response, abort, g, jsonify, make_response, redirect, r
 from waitress import serve
 
 from .camera import CameraFeed, SyntheticCamera, UstreamerCamera
-from .camera_settings import CameraSettings
+from .camera_settings import CameraSettings, SECONDARY_DIR, SECONDARY_HEALTH, read_json
 from .local_sessions import Sessions
 from .recorder import FPS, INTERVALS, PLAYBACK_RATES, OperationError, Recorder
 from .release_info import release_info
 from .snapshots import snapshot_name
-from .system_admin import MAINTENANCE, STATE, SystemStatus, request_admin
+from .system_admin import BACKUP_ACTIVE, MAINTENANCE, STATE, SystemStatus, request_admin
 
 SETUP = Path("/opt/voc-shopcam/first-setup-required")
 LOCAL_INSTALL = Path("/opt/voc-shopcam/local-install")
@@ -31,7 +31,23 @@ SETUP_ENDPOINTS = {"setup_page", "setup_action", "static", "ca_download", "syste
                    "preview", "camera_config", "apply_camera", "start_capture", "stop_capture", "video"}
 
 
-def create_app(recorder, camera_settings=None, public_ca=None):
+def maintenance_in_progress():
+    return MAINTENANCE.is_file() or BACKUP_ACTIVE.is_file()
+
+
+def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_settings=None):
+    camera_configs = {"primary": camera_settings, "secondary": secondary_settings}
+
+    def camera_id():
+        lane = request.args.get("camera", "primary")
+        if lane not in recorder.cameras:
+            abort(404)
+        return lane
+
+    def dual_available():
+        if secondary_settings is None:
+            return False
+        return secondary_settings.configured() or len(read_json(recorder.root / "camera-inventory.json", [])) >= 2
     app = Flask(__name__)
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=8192)
     token = secrets.token_urlsafe(32)
@@ -106,7 +122,7 @@ def create_app(recorder, camera_settings=None, public_ca=None):
                 token.encode("ascii"), request.headers.get("X-ShopCam-Token", "").encode("utf-8")):
             return jsonify(error="Reload ShopCam before making this change."), 403
         if request.method == "POST" and request.endpoint not in (
-                "admin_action", "setup_action", "local_login_action", "local_logout") and MAINTENANCE.is_file():
+                "admin_action", "setup_action", "local_login_action", "local_logout") and maintenance_in_progress():
             raise OperationError("ShopCam is undergoing maintenance.")
 
     @app.after_request
@@ -135,7 +151,9 @@ def create_app(recorder, camera_settings=None, public_ca=None):
         fingerprint = None
         if page == "onboarding" and public_ca and public_ca.is_file():
             fingerprint = hashlib.sha256(public_ca.read_bytes()).hexdigest()
-        return render_template("settings.html", token=page_token(), page=page, fingerprint=fingerprint)
+        return render_template("settings.html", token=page_token(), page=page, fingerprint=fingerprint,
+                               camera_id=camera_id() if page == "camera" else "primary",
+                               dual_available=dual_available())
 
     @app.get("/system")
     def system_page():
@@ -272,8 +290,10 @@ def create_app(recorder, camera_settings=None, public_ca=None):
             operation = {}
         return {**system.sample(), "release": release, "camera_ready": snapshot["camera"]["ready"],
                 "camera_health": camera_health,
+                **({"secondary_camera_health": recorder.cameras["secondary"].frame_status() |
+                    read_json(SECONDARY_HEALTH, {})} if dual_available() else {}),
                 "storage": snapshot["storage"],
-                "busy": bool(snapshot["active"] or snapshot["configuring_camera"] or MAINTENANCE.is_file()
+                "busy": bool(snapshot["active"] or snapshot["configuring_camera"] or maintenance_in_progress()
                              or any(row["state"] in ("queued", "rendering") for row in snapshot["recordings"])),
                 "issues": {"camera_unavailable": not snapshot["camera"]["ready"],
                            "failed_renders": sum(row["state"] == "failed" for row in snapshot["recordings"]),
@@ -315,6 +335,8 @@ def create_app(recorder, camera_settings=None, public_ca=None):
 
     @app.post("/api/system/operation")
     def admin_action():
+        if maintenance_in_progress():
+            raise OperationError("ShopCam is undergoing maintenance.")
         fields = payload().copy()
         action = fields.pop("action", None)
         operations = ("check", "restart", "reboot", "poweroff", "password", "install")
@@ -365,27 +387,33 @@ def create_app(recorder, camera_settings=None, public_ca=None):
 
     @app.get("/api/camera")
     def camera_config():
-        if camera_settings is None:
+        lane = camera_id()
+        settings = camera_configs[lane]
+        if settings is None:
             abort(404)
-        frame, error = recorder.camera.current()
+        frame, error = recorder.cameras[lane].current()
         with recorder.lock:
-            locked = bool(recorder.active or recorder.configuring_camera or camera_settings.pending())
-        return jsonify(**camera_settings.status(), ready=bool(frame), error=error, locked=locked)
+            locked = bool(lane in recorder.active_cameras or recorder.configuring(lane) or settings.pending())
+        return jsonify(**settings.status(), ready=bool(frame), error=error, locked=locked,
+                       name=settings.name(), dual_available=dual_available())
 
     @app.post("/api/camera")
     def apply_camera():
-        if camera_settings is None:
+        lane = camera_id()
+        settings = camera_configs[lane]
+        if settings is None:
             abort(404)
+        flag = "configuring_camera" if lane == "primary" else "configuring_secondary"
         with recorder.lock:
-            if recorder.active or recorder.configuring_camera or camera_settings.pending() or MAINTENANCE.is_file():
+            if lane in recorder.active_cameras or recorder.configuring(lane) or settings.pending() or maintenance_in_progress():
                 raise OperationError("Finish recording or wait for the camera change before applying settings.")
-            recorder.configuring_camera = True
+            setattr(recorder, flag, True)
         try:
-            camera_settings.apply(payload())
+            settings.apply(payload())
         finally:
             with recorder.lock:
-                recorder.camera.invalidate()
-                recorder.configuring_camera = False
+                recorder.cameras[lane].invalidate()
+                setattr(recorder, flag, False)
         return "", 204
 
     def payload():
@@ -412,11 +440,11 @@ def create_app(recorder, camera_settings=None, public_ca=None):
 
     @app.get("/api/status")
     def status():
-        return jsonify(recorder.snapshot())
+        return jsonify(recorder.snapshot() | {"dual_available": dual_available()})
 
     @app.get("/api/preview.jpg")
     def preview():
-        frame, error = recorder.camera.current()
+        frame, error = recorder.cameras[camera_id()].current()
         if not frame:
             return jsonify(error=error), 503
         return Response(frame.jpeg, mimetype="image/jpeg", headers={"X-Frame-Sequence": str(frame.sequence)})
@@ -428,9 +456,11 @@ def create_app(recorder, camera_settings=None, public_ca=None):
     @app.post("/api/snapshots")
     def capture_snapshot():
         name = valid_snapshot_name(payload().get("name", ""))
+        lane = camera_id()
+        settings = camera_configs[lane]
         try:
-            identifier = recorder.capture_snapshot(name, lambda: MAINTENANCE.is_file() or (
-                camera_settings is not None and camera_settings.pending()))
+            identifier = recorder.capture_snapshot(name, lambda: maintenance_in_progress() or (
+                settings is not None and settings.pending()), lane)
         except (sqlite3.Error, OSError) as error:
             app.logger.exception("Could not save snapshot")
             raise OperationError("ShopCam could not save the snapshot. Check local storage and try again.") from error
@@ -479,10 +509,32 @@ def create_app(recorder, camera_settings=None, public_ca=None):
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify(error="Recording settings are missing."), 400
+        lane = camera_id()
+        settings = camera_configs[lane]
         with recorder.lock:
-            if MAINTENANCE.is_file() or (camera_settings and camera_settings.pending()):
+            if maintenance_in_progress() or (settings and settings.pending()):
                 raise OperationError("Wait for camera configuration to finish.")
-            return jsonify(id=recorder.start_capture(data.get("name", ""), data.get("interval", 3), data.get("fps", FPS))), 201
+            return jsonify(id=recorder.start_capture(data.get("name", ""), data.get("interval", 3), data.get("fps", FPS), lane)), 201
+
+    @app.post("/api/linked")
+    def start_linked():
+        data = payload()
+        with recorder.lock:
+            if maintenance_in_progress() or any(settings and settings.pending() for settings in camera_configs.values()):
+                raise OperationError("Wait for camera configuration to finish.")
+            return jsonify(id=recorder.start_linked(data.get("name", ""), data.get("interval", 3), data.get("fps", FPS))), 201
+
+    @app.post("/api/linked/<session_id>/stop")
+    def stop_linked(session_id):
+        recorder.stop_linked(session_id)
+        return "", 204
+
+    @app.get("/api/linked/<session_id>/timeline")
+    def linked_timeline(session_id):
+        timeline = recorder.timeline(session_id)
+        if timeline is None:
+            abort(404)
+        return jsonify(timeline)
 
     @app.post("/api/recordings/<take_id>/rename")
     def rename(take_id):
@@ -504,7 +556,7 @@ def create_app(recorder, camera_settings=None, public_ca=None):
     @app.post("/api/recordings/<take_id>/recover")
     def recover(take_id):
         with recorder.lock:
-            if MAINTENANCE.is_file():
+            if maintenance_in_progress():
                 raise OperationError("ShopCam is undergoing maintenance.")
             recorder.retry(take_id)
         return "", 204
@@ -524,6 +576,9 @@ def create_app(recorder, camera_settings=None, public_ca=None):
                 abort(404)
             path, name = result
             # The title remains display metadata. The download name is an independent suggestion.
+            take = recorder._get(take_id)
+            if take and take["session_id"]:
+                name += f' - {take["camera_name"] or "Camera"} ({take["camera_id"]})'
             filename = "".join(char for char in name if char.isalnum() or char in " -_").strip() or "ShopCam recording"
             try:
                 return send_file(path, mimetype="video/mp4", conditional=True, as_attachment=download,
@@ -539,6 +594,7 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--camera", choices=("synthetic", "ustreamer"), required=True)
     parser.add_argument("--snapshot-url", default="http://127.0.0.1:8080/snapshot")
+    parser.add_argument("--dual-usb", action="store_true", help="Enable the second prototype camera lane.")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--hardware-h264", action=argparse.BooleanOptionalAction, default=True,
                         help="Render and verify MP4 with the Raspberry Pi hardware codec.")
@@ -552,8 +608,21 @@ def main():
     try:
         provider = SyntheticCamera() if args.camera == "synthetic" else UstreamerCamera(args.snapshot_url)
         camera_settings = CameraSettings(args.data, synthetic=args.camera == "synthetic")
-        recorder = Recorder(args.data, CameraFeed(provider, orientation=camera_settings.orientation),
-                            encoder, hardware_h264=args.hardware_h264)
+        secondary_settings = None
+        secondary = None
+        labels = None
+        if args.dual_usb:
+            secondary_settings = CameraSettings(args.data / SECONDARY_DIR, synthetic=args.camera == "synthetic", secondary=True)
+            second_provider = (SyntheticCamera() if args.camera == "synthetic"
+                               else UstreamerCamera("http://127.0.0.1:8081/snapshot"))
+            secondary = CameraFeed(second_provider, orientation=secondary_settings.orientation,
+                                   buffered=True, enabled=secondary_settings.configured)
+            labels = {"primary": lambda: camera_settings.name() if secondary_settings.configured() else provider.label,
+                      "secondary": secondary_settings.name}
+        primary = CameraFeed(provider, orientation=camera_settings.orientation,
+                             buffered=secondary_settings.configured if secondary_settings else False)
+        recorder = Recorder(args.data, primary, encoder, hardware_h264=args.hardware_h264,
+                            secondary=secondary, camera_labels=labels)
     except (OperationError, ValueError) as error:
         parser.error(str(error))
 
@@ -563,7 +632,8 @@ def main():
     signal.signal(signal.SIGTERM, terminate)
     recorder.start()
     try:
-        serve(create_app(recorder, camera_settings, args.public_ca), host="127.0.0.1", port=args.port, threads=6)
+        serve(create_app(recorder, camera_settings, args.public_ca, secondary_settings=secondary_settings),
+              host="127.0.0.1", port=args.port, threads=6)
     finally:
         recorder.close()
 

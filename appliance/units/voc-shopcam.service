@@ -9,7 +9,7 @@ User=vocshopcam
 Group=vocshopcam
 WorkingDirectory=/opt/voc-shopcam/current
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/voc-shopcam/current/.venv/bin/python -m shopcam.web --ffmpeg /opt/voc-shopcam/current/bin/ffmpeg --camera ustreamer --data /var/lib/voc-shopcam --port 8765 --public-ca /opt/voc-shopcam/ShopCam-Local-CA.cer
+ExecStart=/opt/voc-shopcam/current/.venv/bin/python -m shopcam.web --ffmpeg /opt/voc-shopcam/current/bin/ffmpeg --camera ustreamer --dual-usb --data /var/lib/voc-shopcam --port 8765 --public-ca /opt/voc-shopcam/ShopCam-Local-CA.cer
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=20s

@@ -6,15 +6,16 @@ import re
 import subprocess
 
 
+CAMERA_LANE_SUFFIX = r"(?: \[(primary|secondary)\])?$"
 SOURCES = {
     "camera": ("-u", "voc-shopcam-camera.service"),
     "application": ("-u", "voc-shopcam.service", "-u", "voc-shopcam-admin.service"),
     "kernel": ("_TRANSPORT=kernel",),
 }
 EVENTS = {
-    "camera": ((r"Camera health: (fresh frames|stale frames|waiting for frames|device absent)$", "Camera {1}"),
-               (r"Camera recovery: restarting capture \(attempt ([1-3]) of 3\)$", "Capture restart attempt {1} of 3"),
-               (r"Camera recovery: fresh frames after restart$", "Fresh frames after capture restart"),
+    "camera": ((r"Camera health: (fresh frames|stale frames|waiting for frames|device absent)" + CAMERA_LANE_SUFFIX, "Camera {1}"),
+               (r"Camera recovery: restarting capture \(attempt ([1-3]) of 3\)" + CAMERA_LANE_SUFFIX, "Capture restart attempt {1} of 3"),
+               (r"Camera recovery: fresh frames after restart" + CAMERA_LANE_SUFFIX, "Fresh frames after capture restart"),
                (r"Camera capture exited", "Capture process exited"),
                (r"Capturing started", "µStreamer started capture"),
                (r"Capturing stopped", "µStreamer stopped capture"),
@@ -56,6 +57,8 @@ def rejected_frame(message):
         if not isinstance(data, dict) or not isinstance(data.get("reason"), str) or data["reason"] not in REJECTIONS:
             return None
         event = {"event": "Camera frame rejected", "reason": data["reason"]}
+        if data.get("camera") in ("primary", "secondary"):
+            event["camera"] = data["camera"]
         for key in ("requested", "negotiated"):
             mode = safe_mode(data.get(key))
             if mode:
@@ -88,6 +91,8 @@ def classify(source, row):
                           if key in {"grab_age", "encode_end", "expose_end", "send"}
                           and type(value) in (int, float) and math.isfinite(value) and abs(value) <= 86400}
                 event = {"event": "Camera frame timing", "timing_seconds": timing}
+                if observed.get("camera") in ("primary", "secondary"):
+                    event["camera"] = observed["camera"]
         except (ValueError, OverflowError):
             pass
     if event is None:
@@ -95,6 +100,8 @@ def classify(source, row):
             match = re.search(pattern, message, re.IGNORECASE)
             if match:
                 event = {"event": label.replace("{1}", match[1].lower()) if "{1}" in label else label}
+                if source == "camera" and pattern.endswith(CAMERA_LANE_SUFFIX) and match.groups()[-1]:
+                    event["camera"] = match.groups()[-1].lower()
                 break
     if event is None:
         return None

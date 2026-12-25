@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from collections import deque
 from http.client import HTTPException, IncompleteRead
 from io import BytesIO
 import math
@@ -22,6 +23,7 @@ class Frame:
     sequence: int
     received: float
     captured: float | None = None
+    available_raw: float | None = None
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -196,13 +198,17 @@ class SyntheticCamera:
 
 
 class CameraFeed:
-    def __init__(self, provider, fresh_seconds=2.5, orientation=None):
+    def __init__(self, provider, fresh_seconds=2.5, orientation=None, *, buffered=False, enabled=None):
         self.label = provider.label
         self.provider = provider
         self.fresh_seconds = fresh_seconds
         self.orientation = orientation
         self.lock = threading.Lock()
         self.latest = None
+        self.buffered = buffered
+        self.enabled = enabled
+        self.history = deque()
+        self.history_bytes = 0
         self.error = "Connecting to camera…"
         self.revision = 0
         self.stopped = threading.Event()
@@ -219,17 +225,24 @@ class CameraFeed:
         with self.lock:
             self.revision += 1
             self.latest = None
+            self.history.clear()
+            self.history_bytes = 0
             self.error = "Waiting for a fresh camera frame…"
 
     def _sample(self):
         token = None
         sequence = 0
         while not self.stopped.is_set():
+            if self.enabled is not None and not self.enabled():
+                self.stopped.wait(0.5)
+                continue
+            buffering = self.buffered() if callable(self.buffered) else self.buffered
             started = time.monotonic()
             with self.lock:
                 revision = self.revision
             try:
                 new_token, jpeg = self.provider.read()
+                captured = new_token if isinstance(self.provider, UstreamerCamera) else ustreamer_now()
                 orientation = self.orientation() if self.orientation else (0, False, False)
                 new_token = new_token, orientation, revision
                 if new_token != token and any(orientation):
@@ -239,15 +252,29 @@ class CameraFeed:
                         continue
                     if new_token != token:
                         sequence += 1
-                        capture = new_token[0] if isinstance(self.provider, UstreamerCamera) else None
-                        self.latest = Frame(jpeg, sequence, time.monotonic(), capture)
+                        available = ustreamer_now()
+                        capture = captured if buffering or isinstance(self.provider, UstreamerCamera) else None
+                        self.latest = Frame(jpeg, sequence, time.monotonic(), capture, available)
+                        if buffering:
+                            self.history.append(self.latest)
+                            self.history_bytes += len(jpeg)
+                            while self.history and (len(self.history) > 12 or self.history_bytes > 32 * 1024 * 1024
+                                                    or available - self.history[0].available_raw > 1.5):
+                                self.history_bytes -= len(self.history.popleft().jpeg)
                         token = new_token
                     self.error = None
             except (OSError, ValueError) as exc:
                 with self.lock:
                     if revision == self.revision:
                         self.error = str(exc)
-            self.stopped.wait(max(0, 0.2 - (time.monotonic() - started)))
+            self.stopped.wait(max(0, (0.125 if buffering else 0.2) - (time.monotonic() - started)))
+
+    def frame_for_slot(self, target, capture_window, deadline):
+        with self.lock:
+            return min((frame for frame in self.history
+                        if target <= frame.captured <= target + capture_window
+                        and frame.available_raw <= deadline),
+                       key=lambda frame: (frame.captured, frame.sequence), default=None)
 
     def current(self):
         with self.lock:
@@ -256,7 +283,7 @@ class CameraFeed:
             now = time.monotonic()
             if self.latest is None or now - self.latest.received > self.fresh_seconds:
                 return None, "The preview is stale. Check the camera connection."
-            if self.latest.captured is not None and ustreamer_now() - self.latest.captured > self.provider.max_age:
+            if self.latest.captured is not None and ustreamer_now() - self.latest.captured > getattr(self.provider, "max_age", 2):
                 return None, "The camera is responding but its preview is stale."
             return self.latest, None
 

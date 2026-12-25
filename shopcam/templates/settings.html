@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='shopcam.css') }}">
   {% if page != 'onboarding' %}<script defer src="{{ url_for('static', filename='settings.js') }}"></script>{% endif %}
 </head>
-<body data-page="{{ page }}">
+<body data-page="{{ page }}" data-camera-id="{{ camera_id }}">
   <header class="site-header"><div class="shell header-inner">
     <a class="brand" href="/"><span class="brand-icon" aria-hidden="true"><i></i></span>ShopCam</a>
     {% include "version.html" %}
@@ -26,6 +26,7 @@
       </section>
       <section class="panel settings-body">
         <form id="settings-form">
+          {% if dual_available %}<label>Camera name<input id="camera-name" maxlength="50" placeholder="{{ 'Camera 2' if camera_id == 'secondary' else 'Camera 1' }}"></label>{% endif %}
           <label>USB camera<select id="device"></select></label>
           <label>Capture format<select id="format"></select></label>
           <label>Resolution<select id="resolution"></select></label>

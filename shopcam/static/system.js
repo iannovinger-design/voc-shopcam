@@ -101,7 +101,8 @@ $("diagnostic-logs")?.addEventListener("toggle", async (event) => {
     $("diagnostic-events").replaceChildren(...result.events.map((item) => {
       const row = document.createElement("li");
       const reason = item.reason ? ` · ${item.reason.replaceAll("_", " ")}` : "";
-      row.textContent = `${new Date(item.time).toLocaleString()} · ${item.source} · ${item.event}${reason}`;
+      const camera = { primary: " · Camera 1", secondary: " · Camera 2" }[item.camera] || "";
+      row.textContent = `${new Date(item.time).toLocaleString()} · ${item.source}${camera} · ${item.event}${reason}`;
       return row;
     }));
     status.textContent = result.unavailable_sources.length ? `Unavailable sources: ${result.unavailable_sources.join(", ")}` :
@@ -114,6 +115,10 @@ $("diagnostic-logs")?.addEventListener("toggle", async (event) => {
 async function poll() {
   try {
     const reply = await fetch("/api/system", { signal: AbortSignal.timeout(4000) });
+    if (reply.headers.get("X-ShopCam-Maintenance") === "1") {
+      location.replace("/system");
+      return;
+    }
     if (reply.status === 401) {
       location.replace("/login");
       return;

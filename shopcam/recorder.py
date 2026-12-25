@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from io import BytesIO
 import logging
 import json
 import os
@@ -12,12 +13,15 @@ import time
 from uuid import uuid4
 
 from .snapshots import Snapshots
+from .camera import ustreamer_now
 
 
 LOG = logging.getLogger(__name__)
 FPS = 25
 INTERVALS = (1, 3, 5, 10)
 PLAYBACK_RATES = (15, 24, 25, 30)
+CAPTURE_WINDOW = 0.25
+CAPTURE_DEADLINE = 0.65
 
 
 class OperationError(Exception):
@@ -52,7 +56,7 @@ class InstanceLock:
 
 class Recorder:
     def __init__(self, root, camera, ffmpeg, reserve_bytes=512 * 1024 * 1024, camera_grace=10,
-                 *, hardware_h264=False):
+                 *, hardware_h264=False, secondary=None, camera_labels=None):
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.owner = InstanceLock(self.root / ".recorder.lock")
@@ -64,9 +68,15 @@ class Recorder:
         self.lock = threading.RLock()
         self.stopped = threading.Event()
         self.render_pending = threading.Event()
-        self.active = None
-        self.capture_warning = None
+        self.cameras = {"primary": camera}
+        if secondary is not None:
+            self.cameras["secondary"] = secondary
+        self.camera_labels = camera_labels or {}
+        self.active_cameras = {}
+        self.warnings = {}
+        self.linked = None
         self.configuring_camera = False
+        self.configuring_secondary = False
         self.snapshots = Snapshots(self.root)
         self.snapshot_write = threading.Lock()
         self.db = sqlite3.connect(self.root / "recordings.sqlite3", check_same_thread=False)
@@ -80,11 +90,21 @@ class Recorder:
                 detail TEXT, output_bytes INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);
-            CREATE UNIQUE INDEX IF NOT EXISTS one_active_take ON recordings (state) WHERE state = 'recording';
+            CREATE TABLE IF NOT EXISTS linked_slots (
+                take_id TEXT NOT NULL, slot INTEGER NOT NULL, grab_offset REAL,
+                PRIMARY KEY (take_id, slot)
+            );
         """)
         with self.db:
-            if not any(row["name"] == "fps" for row in self.db.execute("PRAGMA table_info(recordings)")):
-                self.db.execute("ALTER TABLE recordings ADD COLUMN fps INTEGER NOT NULL DEFAULT 25")
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(recordings)")}
+            additions = {"fps": "INTEGER NOT NULL DEFAULT 25", "camera_id": "TEXT NOT NULL DEFAULT 'primary'",
+                         "camera_name": "TEXT", "session_id": "TEXT", "missing_slots": "INTEGER NOT NULL DEFAULT 0"}
+            for name, definition in additions.items():
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE recordings ADD COLUMN {name} {definition}")
+            self.db.execute("DROP INDEX IF EXISTS one_active_take")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active_take_per_camera ON recordings(camera_id) WHERE state='recording'")
         saved = self.db.execute("SELECT value FROM settings WHERE id=1").fetchone()
         self.settings = {"interval": 3, "fps": FPS, "reserve_mib": reserve_bytes // 1048576,
                          "cleanup_frames": False, "retention_days": 0}
@@ -95,21 +115,35 @@ class Recorder:
         self.capture_thread = threading.Thread(target=self._capture_loop, name="capture", daemon=True)
         self.render_thread = threading.Thread(target=self._render_loop, name="render", daemon=True)
 
+    @property
+    def active(self):
+        return self.active_cameras.get("primary") or next(iter(self.active_cameras.values()), None)
+
+    def camera_name(self, camera_id):
+        label = self.camera_labels.get(camera_id)
+        return label() if label else self.cameras[camera_id].label
+
+    def configuring(self, camera_id):
+        return self.configuring_camera if camera_id == "primary" else self.configuring_secondary
+
     def start(self):
-        self.camera.start()
+        for camera in self.cameras.values():
+            camera.start()
         self.capture_thread.start()
         self.render_thread.start()
         self.render_pending.set()
 
     def close(self):
         with self.lock:
+            if self.stopped.is_set():
+                return
             self.stopped.set()
-            if self.active:
-                self._end_capture("interrupted", "ShopCam shut down during this recording.")
+            self._finish_all("interrupted", "ShopCam shut down during this recording.")
         self.render_pending.set()
         self.capture_thread.join()
         self.render_thread.join()
-        self.camera.close()
+        for camera in self.cameras.values():
+            camera.close()
         self.db.close()
         self.owner.close()
 
@@ -125,16 +159,35 @@ class Recorder:
                         folder.replace(self.root / folder.name)
                     else:
                         shutil.rmtree(folder)
-        rows = self.db.execute("SELECT id, state FROM recordings WHERE state IN ('recording', 'rendering')").fetchall()
+        rows = self.db.execute("SELECT * FROM recordings WHERE state IN ('recording', 'rendering')").fetchall()
+        linked_counts = {}
+        for row in rows:
+            if row["state"] == "recording" and row["session_id"]:
+                count = max((int(path.stem[6:]) for path in (self.root / row["id"]).glob("frame-*.jpg")
+                             if re.fullmatch(r"frame-\d{6}\.jpg", path.name)), default=row["frames"])
+                linked_counts[row["session_id"]] = max(count, linked_counts.get(row["session_id"], 0))
         with self.db:
             for row in rows:
                 if row["state"] == "recording":
                     directory = self.root / row["id"]
                     frames = sum(1 for path in directory.glob("frame-*.jpg") if re.fullmatch(r"frame-\d{6}\.jpg", path.name))
+                    missing = row["missing_slots"]
+                    if row["session_id"]:
+                        total = max(row["frames"], linked_counts[row["session_id"]])
+                        placeholder = (directory / "missing.jpg").read_bytes() if total else None
+                        for slot in range(1, total + 1):
+                            target = directory / f"frame-{slot:06d}.jpg"
+                            if slot > row["frames"] or not target.is_file():
+                                self._write_frame(target, placeholder)
+                                # A power loss can leave a frame without committed timing or vice versa.
+                                self.db.execute("INSERT OR REPLACE INTO linked_slots VALUES (?, ?, NULL)", (row["id"], slot))
+                        missing = self.db.execute("SELECT count(*) FROM linked_slots WHERE take_id=? AND grab_offset IS NULL",
+                                                  (row["id"],)).fetchone()[0]
+                        frames = total
                     self.db.execute("""
-                        UPDATE recordings SET state = 'interrupted', frames = ?, partial = 1,
+                        UPDATE recordings SET state = 'interrupted', frames = ?, missing_slots = ?, partial = 1,
                         detail = 'ShopCam restarted during this recording.' WHERE id = ?
-                    """, (frames, row["id"]))
+                    """, (frames, missing, row["id"]))
                 else:
                     self.db.execute("UPDATE recordings SET state = 'queued' WHERE id = ?", (row["id"],))
 
@@ -142,12 +195,12 @@ class Recorder:
         disk = shutil.disk_usage(self.root)
         return {"free": disk.free, "total": disk.total, "reserve": self.reserve_bytes, "low": disk.free <= self.reserve_bytes}
 
-    def capture_snapshot(self, name, camera_pending):
+    def capture_snapshot(self, name, camera_pending, camera_id="primary"):
         with self.snapshot_write:
             with self.lock:
-                if self.configuring_camera or camera_pending():
+                if self.configuring(camera_id) or camera_pending():
                     raise OperationError("Wait for camera configuration to finish.")
-                frame, error = self.camera.current()
+                frame, error = self.cameras[camera_id].current()
                 if frame is None:
                     raise OperationError(error or "The camera is unavailable.")
             space = self._space()
@@ -156,31 +209,38 @@ class Recorder:
             return self.snapshots.add(name, frame.jpeg)
 
     def snapshot(self):
-        frame, camera_error = self.camera.current()
         disk = self._space()
         with self.lock:
-            active, library = None, []
+            active, library = {}, []
             for row in self.db.execute("SELECT * FROM recordings ORDER BY started_at DESC, id DESC"):
                 take = dict(row)
-                if take["state"] == "recording" and self.active:
-                    take["elapsed"] = time.monotonic() - self.active["started"]
-                    active = take
+                lane = take["camera_id"]
+                if take["state"] == "recording" and lane in self.active_cameras:
+                    take["elapsed"] = time.monotonic() - self.active_cameras[lane]["started"]
+                    active[lane] = take
                 else:
                     library.append(take)
-            return {"camera": {"label": self.camera.label, "ready": frame is not None,
-                               "error": camera_error},
-                    "storage": disk, "active": active, "capture_warning": self.capture_warning,
+            cameras = {}
+            for lane, feed in self.cameras.items():
+                frame, error = feed.current()
+                cameras[lane] = {"label": self.camera_name(lane), "ready": frame is not None, "error": error,
+                                 "active": active.get(lane), "warning": self.warnings.get(lane),
+                                 "configuring": self.configuring(lane)}
+            return {"camera": cameras["primary"], "cameras": cameras,
+                    "linked": self.linked["id"] if self.linked else None,
+                    "storage": disk, "active": active.get("primary") or next(iter(active.values()), None),
+                    "capture_warning": self.warnings.get("primary"),
                     "recordings": library, "fps": FPS, "settings": dict(self.settings),
-                    "configuring_camera": self.configuring_camera}
+                    "configuring_camera": self.configuring_camera or self.configuring_secondary}
 
-    def start_capture(self, name, interval, fps=FPS):
+    def start_capture(self, name, interval, fps=FPS, camera_id="primary"):
         name = self._validate_name(name)
         if type(fps) is not int or fps not in PLAYBACK_RATES:
             raise OperationError("Choose one of the offered playback rates.")
         if type(interval) is not int or interval not in INTERVALS:
             raise OperationError("Choose one of the offered capture intervals.")
         with self.lock:
-            return self._start_capture_locked(name, interval, fps)
+            return self._begin_takes(name, interval, fps, (camera_id,))[0]
 
     @staticmethod
     def _validate_name(name):
@@ -188,25 +248,73 @@ class Recorder:
             raise OperationError("Enter a recording name of up to 100 characters.")
         return name.strip()
 
-    def _start_capture_locked(self, name, interval, fps):
-        if self.active or self.configuring_camera:
-            raise OperationError("Wait for the current recording or camera change to finish.")
-        frame, error = self.camera.current()
-        if frame is None:
-            raise OperationError(error)
+    def start_linked(self, name, interval, fps=FPS):
+        name = self._validate_name(name)
+        if type(interval) is not int or interval not in INTERVALS or type(fps) is not int or fps not in PLAYBACK_RATES:
+            raise OperationError("Choose an offered capture interval and playback rate.")
+        with self.lock:
+            if len(self.cameras) != 2:
+                raise OperationError("Configure two cameras before starting a linked recording.")
+            return self._begin_takes(name, interval, fps, tuple(self.cameras))[1]
+
+    def _begin_takes(self, name, interval, fps, lanes):
+        frames = {}
+        for lane in lanes:
+            if lane not in self.cameras:
+                raise OperationError("Choose an available camera.")
+            if lane in self.active_cameras or self.configuring(lane):
+                raise OperationError("Wait for the current recording or camera change to finish.")
+            frame, error = self.cameras[lane].current()
+            if frame is None:
+                raise OperationError(f"{self.camera_name(lane)}: {error}")
+            frames[lane] = frame
         if self._space()["low"]:
             raise OperationError("Storage is too low to start a recording.")
         started = datetime.now(timezone.utc)
-        take_id = uuid4().hex
-        (self.root / take_id).mkdir()
-        with self.db:
-            self.db.execute("INSERT INTO recordings (id, name, started_at, interval, fps, state) VALUES (?, ?, ?, ?, ?, 'recording')",
-                            (take_id, name or "Workshop recording", started.isoformat(), interval, fps))
-            self._save_settings({"interval": interval, "fps": fps})
+        session = uuid4().hex if len(lanes) == 2 else None
+        ids = {lane: uuid4().hex for lane in lanes}
+        created = []
+        placeholders = {}
+        try:
+            with self.db:
+                for lane, take_id in ids.items():
+                    folder = self.root / take_id
+                    folder.mkdir()
+                    created.append(folder)
+                    if session:
+                        placeholders[lane] = self._make_placeholder(folder, frames[lane])
+                    self.db.execute("""INSERT INTO recordings
+                        (id, name, started_at, interval, fps, state, camera_id, camera_name, session_id)
+                        VALUES (?, ?, ?, ?, ?, 'recording', ?, ?, ?)""",
+                                    (take_id, name or "Workshop recording", started.isoformat(), interval, fps,
+                                     lane, self.camera_name(lane) if self.camera_labels else None, session))
+                self._save_settings({"interval": interval, "fps": fps})
+        except (OSError, sqlite3.Error) as exc:
+            for folder in created:
+                shutil.rmtree(folder, ignore_errors=True)
+            raise OperationError("Could not initialize the recording. Check local storage.") from exc
         launch = time.monotonic()
-        self.active = {"id": take_id, "started": launch, "due": launch, "sequence": None, "unavailable": None}
-        self.capture_warning = None
-        return take_id
+        for lane, take_id in ids.items():
+            self.active_cameras[lane] = {"id": take_id, "started": launch, "due": launch,
+                                         "sequence": None, "unavailable": None}
+            self.warnings.pop(lane, None)
+        if session:
+            self.linked = {"id": session, "origin": ustreamer_now(), "slot": 0, "interval": interval,
+                           "placeholders": placeholders}
+        return next(iter(ids.values())), session
+
+    @staticmethod
+    def _make_placeholder(folder, frame):
+        from PIL import Image, ImageDraw
+
+        with Image.open(BytesIO(frame.jpeg)) as image:
+            placeholder = Image.new("RGB", image.size, "#25282b")
+        ImageDraw.Draw(placeholder).text((24, 24), "Camera frame unavailable", fill="white")
+        stream = BytesIO()
+        placeholder.save(stream, "JPEG", quality=72)
+        jpeg = stream.getvalue()
+        Recorder._write_frame(folder / "missing.jpg", jpeg)
+        return jpeg
 
     def _save_settings(self, updates):
         settings = self.settings | updates
@@ -230,7 +338,12 @@ class Recorder:
             row = self._get(take_id)
             if not title or row is None or row["state"] == "recording":
                 raise OperationError("Enter a name for an existing library recording.")
-            self.db.execute("UPDATE recordings SET name=? WHERE id=?", (title, take_id))
+            if row["session_id"]:
+                if self.linked and self.linked["id"] == row["session_id"]:
+                    raise OperationError("Stop the linked recording before renaming it.")
+                self.db.execute("UPDATE recordings SET name=? WHERE session_id=?", (title, row["session_id"]))
+            else:
+                self.db.execute("UPDATE recordings SET name=? WHERE id=?", (title, take_id))
 
     def delete(self, take_id):
         with self.lock:
@@ -249,6 +362,7 @@ class Recorder:
                     raise OperationError("Close playback or downloads of this recording, then retry deletion.") from error
             try:
                 with self.db:
+                    self.db.execute("DELETE FROM linked_slots WHERE take_id = ?", (take_id,))
                     self.db.execute("DELETE FROM recordings WHERE id = ?", (take_id,))
             except sqlite3.Error:
                 if removed.exists():
@@ -269,6 +383,7 @@ class Recorder:
             if re.fullmatch(r"frame-\d{6}\.jpg", frame.name) and frame.is_file():
                 frame.unlink()
                 count += 1
+        (self.root / take["id"] / "missing.jpg").unlink(missing_ok=True)
         return count
 
     def cleanup_sources(self):
@@ -317,65 +432,155 @@ class Recorder:
 
     def stop_capture(self, take_id):
         with self.lock:
-            if not self.active or self.active["id"] != take_id:
+            lane = next((lane for lane, take in self.active_cameras.items() if take["id"] == take_id), None)
+            if lane is None:
                 raise OperationError("That recording is no longer active. Refresh its status.")
+            if self.linked:
+                raise OperationError("Use Stop linked recording to end both perspectives.")
             if self._get(take_id)["frames"]:
-                self._end_capture("queued", None)
+                self._end_capture(lane, "queued", None)
                 self.render_pending.set()
             else:
-                self._end_capture("interrupted", "Stopped before the camera saved a frame.")
+                self._end_capture(lane, "interrupted", "Stopped before the camera saved a frame.")
 
-    def _end_capture(self, state, detail):
-        partial = int(state == "interrupted")
+    def stop_linked(self, session_id):
+        with self.lock:
+            if self.linked is None or self.linked["id"] != session_id:
+                raise OperationError("That linked recording is no longer active.")
+            if self.linked["slot"]:
+                self._finish_all("queued", None)
+                self.render_pending.set()
+            else:
+                self._finish_all("interrupted", "Stopped before the first linked capture slot.")
+
+    def _finish_all(self, state, detail):
         with self.db:
-            self.db.execute("UPDATE recordings SET state = ?, detail = ?, elapsed = ?, partial = ? WHERE id = ?",
-                            (state, detail, time.monotonic() - self.active["started"], partial, self.active["id"]))
-        self.active = None
-        self.capture_warning = None
+            for lane in tuple(self.active_cameras):
+                self._update_finished(self.active_cameras[lane], state, detail)
+        self.active_cameras.clear()
+        self.warnings.clear()
+        self.linked = None
+
+    def _update_finished(self, take, state, detail):
+        self.db.execute("UPDATE recordings SET state = ?, detail = ?, elapsed = ?, partial = ? WHERE id = ?",
+                        (state, detail, time.monotonic() - take["started"], int(state == "interrupted"), take["id"]))
+
+    def _end_capture(self, lane, state, detail):
+        with self.db:
+            self._update_finished(self.active_cameras[lane], state, detail)
+        del self.active_cameras[lane]
+        self.warnings.pop(lane, None)
+
+    def timeline(self, session_id):
+        with self.lock:
+            takes = self.db.execute("SELECT id, camera_id, camera_name, started_at, name, interval, fps FROM recordings "
+                                    "WHERE session_id=? ORDER BY camera_id", (session_id,)).fetchall()
+            if not takes:
+                return None
+            return {"session_id": session_id, "tracks": [dict(take) | {
+                "slots": [dict(slot) for slot in self.db.execute(
+                    "SELECT slot, grab_offset FROM linked_slots WHERE take_id=? ORDER BY slot", (take["id"],))]
+            } for take in takes]}
 
     def _capture_loop(self):
         while not self.stopped.wait(0.05):
             with self.lock:
-                if self.active:
-                    self._capture_tick()
+                if self.linked:
+                    self._capture_linked()
+                else:
+                    for lane in tuple(self.active_cameras):
+                        self._capture_tick(lane)
 
-    def _capture_tick(self):
+    def _capture_tick(self, lane="primary"):
         now = time.monotonic()
-        row = self._get(self.active["id"])
-        frame, error = self.camera.current()
+        take = self.active_cameras[lane]
+        row = self._get(take["id"])
+        frame, error = self.cameras[lane].current()
         if frame is None:
-            if self.active["unavailable"] is None:
-                self.active["unavailable"] = now
-            self.capture_warning = error
-            if now - self.active["unavailable"] >= self.camera_grace:
-                self._end_capture("interrupted", "Camera feed was unavailable. Saved frames are available for recovery.")
+            if take["unavailable"] is None:
+                take["unavailable"] = now
+            self.warnings[lane] = error
+            if now - take["unavailable"] >= self.camera_grace:
+                self._end_capture(lane, "interrupted", "Camera feed was unavailable. Saved frames are available for recovery.")
             return
-        self.active["unavailable"] = None
-        self.capture_warning = None
-        if now < self.active["due"] or frame.sequence == self.active["sequence"]:
+        take["unavailable"] = None
+        self.warnings.pop(lane, None)
+        if now < take["due"] or frame.sequence == take["sequence"]:
             return
-        if self._space()["low"]:
-            self._end_capture("interrupted", "Recording stopped because storage reached its reserve.")
+        if not self._will_fit(len(frame.jpeg)):
+            self._end_capture(lane, "interrupted", "Recording stopped because storage reached its reserve.")
             return
         count = row["frames"] + 1
         target = self.root / row["id"] / f"frame-{count:06d}.jpg"
-        temporary = target.with_suffix(".tmp")
         try:
-            with temporary.open("wb") as stream:
-                stream.write(frame.jpeg)
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(target)
+            self._write_frame(target, frame.jpeg)
         except OSError:
             LOG.exception("Could not save frame in take %s", row["id"])
-            self._end_capture("interrupted", "A frame could not be written. Check storage before retrying.")
+            self._end_capture(lane, "interrupted", "A frame could not be written. Check storage before retrying.")
             return
         with self.db:
             self.db.execute("UPDATE recordings SET frames = ?, elapsed = ? WHERE id = ?",
-                            (count, now - self.active["started"], row["id"]))
-        self.active["sequence"] = frame.sequence
-        elapsed_intervals = int((now - self.active["due"]) // row["interval"])
-        self.active["due"] += (elapsed_intervals + 1) * row["interval"]
+                            (count, now - take["started"], row["id"]))
+        take["sequence"] = frame.sequence
+        elapsed_intervals = int((now - take["due"]) // row["interval"])
+        take["due"] += (elapsed_intervals + 1) * row["interval"]
+
+    def _will_fit(self, size):
+        space = self._space()
+        return space["free"] - size > space["reserve"]
+
+    @staticmethod
+    def _write_frame(target, jpeg):
+        temporary = target.with_suffix(".tmp")
+        try:
+            with temporary.open("wb") as stream:
+                stream.write(jpeg)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _capture_linked(self):
+        session = self.linked
+        target = session["origin"] + session["slot"] * session["interval"]
+        deadline = target + CAPTURE_DEADLINE
+        if ustreamer_now() < deadline:
+            return
+        frames = {lane: self.cameras[lane].frame_for_slot(target, CAPTURE_WINDOW, deadline)
+                  for lane in self.active_cameras}
+        images = {lane: frame.jpeg if frame else session["placeholders"][lane] for lane, frame in frames.items()}
+        if not self._will_fit(sum(map(len, images.values()))):
+            self._finish_all("interrupted", "Linked recording stopped because storage reached its reserve.")
+            return
+        slot = session["slot"] + 1
+        written = []
+        try:
+            with self.db:
+                for lane, take in self.active_cameras.items():
+                    frame = frames[lane]
+                    folder = self.root / take["id"]
+                    path = folder / f"frame-{slot:06d}.jpg"
+                    self._write_frame(path, images[lane])
+                    written.append(path)
+                    if frame is None:
+                        self.warnings[lane] = "Missing frame marked in the linked recording."
+                    else:
+                        self.warnings.pop(lane, None)
+                    offset = frame.captured - session["origin"] if frame else None
+                    self.db.execute("INSERT INTO linked_slots VALUES (?, ?, ?)", (take["id"], slot, offset))
+                    self.db.execute("UPDATE recordings SET frames=?, missing_slots=missing_slots+?, elapsed=? WHERE id=?",
+                                    (slot, int(frame is None), time.monotonic() - take["started"], take["id"]))
+        except (OSError, sqlite3.Error):
+            LOG.exception("Could not commit linked slot %d", slot)
+            for path in written:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    LOG.warning("Could not remove uncommitted linked frame %s", path.name)
+            self._finish_all("interrupted", "A linked frame could not be written. Check local storage before retrying.")
+            return
+        session["slot"] = slot
 
     def retry(self, take_id):
         with self.lock, self.db:

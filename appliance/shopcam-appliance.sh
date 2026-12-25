@@ -7,6 +7,7 @@ payload=$(dirname -- "$source_dir")
 config=/etc/voc-shopcam
 root=/opt/voc-shopcam
 backup_root=/var/backups/voc-shopcam
+backup_active=/run/voc-shopcam-backup-active
 state=/var/lib/voc-shopcam
 services=(voc-shopcam-camera.service voc-shopcam.service voc-shopcam-https.service)
 
@@ -24,7 +25,7 @@ import json,sys
 d=json.load(sys.stdin)
 if d["active"] or d.get("configuring_camera") or any(r["state"] in ("queued", "rendering") for r in d["recordings"]):
     raise SystemExit("Finish recording, rendering, and camera configuration before maintenance.")'
-    [[ ! -e $state/camera-request.json ]] || die 'Wait for the pending camera change.'
+    [[ ! -e $state/camera-request.json && ! -e $state/camera-secondary/camera-request.json ]] || die 'Wait for the pending camera change.'
 }
 
 read_version() {
@@ -51,9 +52,13 @@ build_release() {
     install -m 0644 "$payload/requirements.txt" "$release/requirements.txt"
     install -d -m 0755 "$release/units"
     install -m 0644 "$source_dir"/units/*.service "$release/units/"
+    local ffmpeg="$root/current/bin/ffmpeg"
+    printf '%s  %s\n' b981c3bcf3250d352bcdb568ab028ef3dfe9140897d8d3d95a3a2a09b44fc7a4 "$ffmpeg" | sha256sum -c - \
+        || die 'The active release does not have the expected hardware encoder.'
+    install -D -m 0755 "$ffmpeg" "$release/bin/ffmpeg"
     install -d -m 0755 "$release/maintenance/admin"
     install -m 0644 "$source_dir"/admin/*.py "$release/maintenance/admin/"
-    install -m 0644 "$source_dir"/{shopcam-appliance.sh,verify-backup.py,VERSION,admin-release.conf} "$release/maintenance/"
+    install -m 0644 "$source_dir"/{shopcam-appliance.sh,verify-backup.py,VERSION,admin-release.conf,shopcam-maintenance.caddy} "$release/maintenance/"
     install -m 0644 "$source_dir/90-voc-shopcam-journal.conf" "$source_dir/00-voc-shopcam.conf" "$release/maintenance/"
     (umask 022
      python3 -m venv "$release/.venv"
@@ -79,21 +84,89 @@ wait_camera() {
 }
 
 write_backup() {
-    local label=$1 destination
+    local label=$1 destination partial checksum file entry
     install -d -m 0700 "$backup_root"
     destination="$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-$label.tar.gz"
-    test ! -e "$destination"
+    partial="$destination.partial"
+    checksum="$destination.sha256.partial"
+    [[ ! -e $destination && ! -e $partial && ! -e $checksum ]] || die 'A backup with the same timestamp already exists.'
     local extra=()
     if [[ -f $root/local-install ]]; then
         extra+=(opt/voc-shopcam/local-install var/lib/voc-shopcam-admin/local-account.json)
         if [[ -f /var/lib/voc-shopcam-admin/transport.json ]]; then extra+=(var/lib/voc-shopcam-admin/transport.json); fi
     fi
-    tar -C / -czf "$destination" etc/hosts etc/voc-shopcam var/lib/voc-shopcam var/lib/voc-shopcam-proxy opt/voc-shopcam/current "${extra[@]}" \
-        etc/systemd/system/voc-shopcam.service etc/systemd/system/voc-shopcam-camera.service etc/systemd/system/voc-shopcam-https.service
-    tar -tzf "$destination" >/dev/null
-    (cd "$backup_root" && sha256sum "${destination##*/}" > "${destination##*/}.sha256" && sha256sum -c "${destination##*/}.sha256")
-    python3 "$source_dir/verify-backup.py" "$destination"
+    if [[ -d /etc/NetworkManager/system-connections ]]; then extra+=(etc/NetworkManager/system-connections); fi
+    # Caddy stays online. Archive the CA material, leaving its live caches and logs alone.
+    for file in root.crt root.key intermediate.crt intermediate.key; do
+        entry="var/lib/voc-shopcam-proxy/caddy/pki/authorities/local/$file"
+        if [[ -f /$entry ]]; then extra+=("$entry"); fi
+    done
+    if ! tar -C / -czf "$partial" "${extra[@]}" etc/hosts etc/voc-shopcam opt/voc-shopcam/current \
+            etc/systemd/system/voc-shopcam.service etc/systemd/system/voc-shopcam-camera.service \
+            etc/systemd/system/voc-shopcam-https.service var/lib/voc-shopcam; then
+        die 'Backup archive creation failed. The incomplete archive is marked .partial.'
+    fi
+    tar -tzf "$partial" >/dev/null || die 'Backup archive readback failed.'
+    python3 "$source_dir/verify-backup.py" "$partial" || die 'Backup data verification failed.'
+    local digest
+    digest=$(sha256sum "$partial") || die 'Backup checksum failed.'
+    printf '%s  %s\n' "${digest%% *}" "${destination##*/}" > "$checksum"
+    mv -T -- "$partial" "$destination"
+    mv -T -- "$checksum" "$destination.sha256"
     printf 'Verified backup: %s\n' "$destination"
+}
+
+install_maintenance_gateway() {
+    local live="$config/Caddyfile" snippet="$config/shopcam-maintenance.caddy" saved
+    local import_line="    import /etc/voc-shopcam/shopcam-maintenance.caddy"
+    if grep -Fxq "$import_line" "$live" && cmp -s "$source_dir/shopcam-maintenance.caddy" "$snippet"; then
+        return 0
+    fi
+    # Fresh images already include the snippet. Migrate only the known local install template.
+    grep -Fxq '(shopcam_local_proxy) {' "$live" || return 1
+    saved=$(mktemp -d "$config/.maintenance-gateway.XXXXXX") || return
+    if ! cp -a "$live" "$saved/Caddyfile" ||
+        { [[ -e $snippet ]] && ! cp -a "$snippet" "$saved/snippet"; }; then
+        return 1
+    fi
+    if install -m 0644 "$source_dir/shopcam-maintenance.caddy" "$snippet" &&
+        { grep -Fxq "$import_line" "$live" ||
+            { cp -a "$live" "$saved/updated" &&
+              awk -v line="$import_line" '{ print } $0 == "(shopcam_local_proxy) {" { print line }' "$live" > "$saved/updated" &&
+              mv -T "$saved/updated" "$live"; }; } &&
+        /usr/bin/caddy adapt --config "$live" --adapter caddyfile >/dev/null &&
+        systemctl restart voc-shopcam-https.service; then
+        rm -f "$saved/Caddyfile" "$saved/snippet"
+        rmdir "$saved"
+        return 0
+    fi
+    mv -T "$saved/Caddyfile" "$live"
+    if [[ -e $saved/snippet ]]; then mv -T "$saved/snippet" "$snippet"; else rm -f "$snippet"; fi
+    systemctl start voc-shopcam-https.service || true
+    rmdir "$saved" 2>/dev/null || true
+    return 1
+}
+
+end_backup_window() {
+    local result=$?
+    trap - EXIT
+    if (( result )); then
+        systemctl start "${services[@]}" || printf 'ShopCam: Service recovery requires review.\n' >&2
+    fi
+    rm -f -- "$backup_active"
+    exit "$result"
+}
+
+begin_backup_window() {
+    require_idle
+    trap end_backup_window EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    install -m 0644 /dev/null "$backup_active"
+    require_idle
+    # There is no stable backup while the recorder or the camera inventory can write.
+    systemctl stop voc-shopcam.service voc-shopcam-camera.service
 }
 
 switch_release() {
@@ -135,26 +208,22 @@ maintenance() {
     local operation=$1 previous candidate
     test -L "$root/current"
     previous=$(readlink -f "$root/current")
+    require_idle
     case "$operation" in
         update)
             command -v v4l2-ctl >/dev/null || die 'The existing Pi v4l-utils package is required.'
             build_release
             candidate=$release
+            enable_persistent_diagnostics || die 'Could not enable the persistent diagnostic journal.'
+            install_maintenance_gateway || die 'Could not configure the maintenance page.'
             ;;
         rollback) candidate=$(readlink -f "$root/previous"); test -d "$candidate/units" ;;
     esac
-    require_idle
-    if [[ $operation == update ]]; then
-        enable_persistent_diagnostics || die 'Could not enable the persistent diagnostic journal.'
-    fi
-    trap 'systemctl start voc-shopcam.service voc-shopcam-https.service || true' EXIT
-    systemctl stop voc-shopcam-https.service
-    require_idle
-    systemctl stop voc-shopcam.service
+    begin_backup_window
     write_backup "$operation"
     if [[ $operation == backup ]]; then
-        systemctl start voc-shopcam.service voc-shopcam-https.service
-        wait_camera
+        systemctl start voc-shopcam-camera.service voc-shopcam.service
+        wait_camera || die 'Backup verified, but the recorder or camera did not recover.'
     else
         if [[ ! -d $previous/units ]]; then
             install -d -m 0755 "$previous/units"
@@ -163,9 +232,9 @@ maintenance() {
         if [[ -f $config/ShopCam-Local-CA.cer ]]; then
             install -m 0644 "$config/ShopCam-Local-CA.cer" "$root/ShopCam-Local-CA.cer"
         fi
-        systemctl stop voc-shopcam-camera.service
-        if ! switch_release "$candidate" || ! wait_camera || ! systemctl start voc-shopcam-https.service ||
-            ! restart_release_admin || { [[ $operation == update ]] && ! repair_local_hostname; }; then
+        if ! switch_release "$candidate" || ! wait_camera ||
+            { [[ $operation == update ]] && ! repair_local_hostname; } ||
+            ! restart_release_admin; then
             systemctl stop voc-shopcam.service voc-shopcam-camera.service
             if ! switch_release "$previous" || ! wait_camera; then
                 die 'The prior release was selected but camera recovery requires review. The backup is retained.'
@@ -174,8 +243,8 @@ maintenance() {
         fi
         point_release "$previous" previous
     fi
-    trap - EXIT
 }
+
 
 if [[ ${1:-} == check-version ]]; then
     read_version
@@ -185,12 +254,9 @@ verify_host
 case "${1:-}" in
     backup|update|rollback) maintenance "$1" ;;
     uninstall)
-        require_idle
-        trap 'systemctl start voc-shopcam.service || true' EXIT
-        systemctl stop voc-shopcam.service
+        begin_backup_window
         write_backup uninstall
         systemctl disable --now "${services[@]}"
-        trap - EXIT
         printf 'Appliance services disabled. Data, certificates, releases and the backup are retained.\n'
         ;;
     *) die 'Use check-version, backup, update, rollback or uninstall.' ;;

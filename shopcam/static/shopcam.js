@@ -7,8 +7,6 @@ let busy = false;
 let connected = false;
 let statusRequest = 0;
 let librarySignature = null;
-let previewUrl = null;
-let previewSequence = null;
 let defaultsLoaded = false;
 
 function status(element, text, kind = "") {
@@ -86,6 +84,8 @@ function renderLibrary(takes) {
     const date = new Date(take.started_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
     const file = take.state === "ready" ? ` · ${(take.frames / take.fps).toFixed(1)} s video · ${storageSize(take.output_bytes)}` : "";
     meta.textContent = `${date} · ${duration(take.elapsed)} recorded · ${take.frames} frames · ${take.fps} fps${file}`;
+    if (take.camera_name) meta.textContent += ` · ${take.camera_name}`;
+    if (take.session_id) meta.textContent += ` · Linked · ${take.missing_slots} missing slots`;
     info.append(title, meta);
     if (take.detail) {
       const detail = document.createElement("div");
@@ -130,6 +130,7 @@ function renderLibrary(takes) {
 }
 
 function enableControls() {
+  enableDualControls();
   $("start").disabled = busy || !connected || !latest || !latest.camera.ready || latest.storage.low ||
     !!latest.active || latest.configuring_camera;
   $("stop").disabled = busy || !connected || !latest || !latest.active;
@@ -138,6 +139,7 @@ function enableControls() {
 }
 
 function draw(data) {
+  drawDual(data);
   const active = data.active;
   if (!defaultsLoaded) {
     $("interval").value = data.settings.interval;
@@ -145,7 +147,7 @@ function draw(data) {
     defaultsLoaded = true;
     showSpeed();
   }
-  $("camera-mode").textContent = data.camera.label;
+  $("camera-mode").textContent = data.dual_available ? "" : data.camera.label;
   status($("camera-state"), data.camera.ready ? "Camera ready" : "Camera unavailable", data.camera.ready ? "good" : "warning");
   status($("record-state"), active ? "Recording" : "Idle", active ? "recording" : "");
   $("record-form").hidden = !!active;
@@ -173,6 +175,10 @@ async function refresh() {
   const sequence = ++statusRequest;
   try {
     const response = await fetch("/api/status", { signal: AbortSignal.timeout(2500) });
+    if (response.headers.get("X-ShopCam-Maintenance") === "1") {
+      location.replace("/system");
+      return;
+    }
     if (response.status === 401) {
       location.replace("/login");
       return;
@@ -296,34 +302,137 @@ $("snapshot-form").addEventListener("submit", async (event) => {
 });
 $("snapshot-player").addEventListener("close", () => $("snapshot-image").removeAttribute("src"));
 
-async function refreshPreview() {
+
+const lanes = ["primary", "secondary"];
+const cameraPreviews = new Map();
+
+function enableDualControls() {
+  if (!latest?.dual_available) return;
+  const blocked = busy || !connected || latest.storage.low;
+  for (const lane of lanes) {
+    const prefix = `dual-${lane}`;
+    const camera = latest.cameras[lane];
+    $(`${prefix}-start`).disabled = blocked || !camera.ready || !!camera.active || camera.configuring;
+    $(`${prefix}-stop`).disabled = busy || !connected || !camera.active;
+    $(`${prefix}-snapshot`).disabled = blocked || !camera.ready || camera.configuring;
+  }
+  $("dual-linked-start").disabled = blocked ||
+    lanes.some(lane => {
+      const camera = latest.cameras[lane];
+      return !camera.ready || !!camera.active || camera.configuring;
+    });
+  $("dual-linked-stop").disabled = busy || !connected || !latest.linked;
+}
+
+function drawDual(data) {
+  $("single-workspace").hidden = data.dual_available;
+  let workspace = $("dual-workspace");
+  if (!data.dual_available) {
+    if (workspace) workspace.hidden = true;
+    return;
+  }
+  if (!workspace) {
+    const template = $("dual-layout");
+    template.after(template.content.cloneNode(true));
+    workspace = $("dual-workspace");
+    bindDualControls();
+  }
+  workspace.hidden = false;
+  for (const lane of lanes) {
+    const prefix = `dual-${lane}`;
+    const camera = data.cameras[lane];
+    const active = camera.active;
+    $(`${prefix}-title`).textContent = camera.label;
+    status($(`${prefix}-status`), camera.ready ? "Camera ready" : "Camera unavailable",
+      camera.ready ? "good" : "warning");
+    $(`${prefix}-form`).hidden = !!active;
+    $(`${prefix}-current`).hidden = !active;
+    $(`${prefix}-active-title`).textContent = active?.name || "";
+    $(`${prefix}-stop`).hidden = !!active?.session_id;
+    $(`${prefix}-elapsed`).textContent = duration(active?.elapsed);
+    $(`${prefix}-frames`).textContent = String(active ? active.frames - active.missing_slots : 0);
+    $(`${prefix}-missing`).textContent = String(active?.missing_slots || 0);
+    const error = camera.warning || (!camera.ready && camera.error) || "";
+    $(`${prefix}-error`).textContent = error;
+    $(`${prefix}-error`).hidden = !error;
+  }
+  $("dual-linked-form").hidden = !!data.linked;
+  $("dual-linked-stop").hidden = !data.linked;
+}
+
+function bindRecording(prefix, path) {
+  $(`${prefix}-form`).addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = $(`${prefix}-name`);
+    if (await change(path, {
+      name: name.value,
+      interval: Number($(`${prefix}-interval`).value),
+      fps: Number($(`${prefix}-fps`).value),
+    })) name.value = "";
+  });
+}
+
+function bindDualControls() {
+  for (const lane of lanes) {
+    const prefix = `dual-${lane}`;
+    bindRecording(prefix, `/api/recordings?camera=${lane}`);
+    $(`${prefix}-stop`).addEventListener("click", () => {
+      const active = latest?.cameras[lane].active;
+      if (active) change(`/api/recordings/${active.id}/stop`);
+    });
+    $(`${prefix}-snapshot`).addEventListener("click", async () => {
+      if (await change(`/api/snapshots?camera=${lane}`)) {
+        notice("Snapshot saved.", "success");
+        refreshSnapshots();
+      }
+    });
+  }
+  bindRecording("dual-linked", "/api/linked");
+  $("dual-linked-stop").addEventListener("click", () => {
+    if (latest?.linked) change(`/api/linked/${latest.linked}/stop`);
+  });
+}
+
+async function loadPreview(key, path, image, message) {
   try {
-    const response = await fetch("/api/preview.jpg", { signal: AbortSignal.timeout(1700) });
+    const response = await fetch(path, { signal: AbortSignal.timeout(1700) });
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
-      throw new Error(result.error || "Waiting for a camera frame…");
+      throw new Error(result.error || "Waiting for a camera frameâ€¦");
     }
     const sequence = response.headers.get("X-Frame-Sequence");
-    if (sequence !== previewSequence || !previewUrl) {
+    const previous = cameraPreviews.get(key);
+    if (sequence !== previous?.sequence || !previous?.url) {
       const url = URL.createObjectURL(await response.blob());
-      const previous = previewUrl;
-      $("preview-image").src = url;
-      previewUrl = url;
-      previewSequence = sequence;
-      if (previous) URL.revokeObjectURL(previous);
+      image.src = url;
+      if (previous) URL.revokeObjectURL(previous.url);
+      cameraPreviews.set(key, { url, sequence });
     } else if (response.body) {
       await response.body.cancel();
     }
-    $("preview-image").hidden = false;
-    $("preview-message").hidden = true;
+    image.hidden = false;
+    message.hidden = true;
   } catch (error) {
-    $("preview-image").hidden = true;
-    $("preview-message").hidden = false;
-    $("preview-message").textContent = error.name === "TimeoutError" || error instanceof TypeError ? "Preview disconnected. Retrying…" : error.message;
-  } finally {
-    setTimeout(refreshPreview, 200);
+    cameraPreviews.delete(key);
+    if (image.src) URL.revokeObjectURL(image.src);
+    image.removeAttribute("src");
+    image.hidden = true;
+    message.hidden = false;
+    message.textContent = error.name === "TimeoutError" || error instanceof TypeError ?
+      "Preview disconnected. Retryingâ€¦" : error.message;
   }
 }
+
+async function refreshPreview() {
+  if (latest?.dual_available) {
+    await Promise.all(lanes.map(lane => loadPreview(lane, `/api/preview.jpg?camera=${lane}`,
+      $(`dual-${lane}-preview`), $(`dual-${lane}-preview-message`))));
+  } else {
+    await loadPreview("single", "/api/preview.jpg", $("preview-image"), $("preview-message"));
+  }
+  setTimeout(refreshPreview, 200);
+}
+
 
 async function updateStatus() {
   await refresh();

@@ -35,7 +35,8 @@
       </label>
     </nav>
     <div id="message" class="notice" role="alert" hidden></div>
-    <div class="workspace">
+    <template id="dual-layout">{% include "dual-camera.html" %}</template>
+    <div class="workspace" id="single-workspace">
       <section class="panel preview-panel" aria-labelledby="preview-title">
         <header class="panel-header">
           <h2 id="preview-title">Live preview</h2>

@@ -1,5 +1,16 @@
 # ShopCam releases
 
+## Public Beta 2 · 0.6.11
+
+- Preview and record two USB cameras on a Raspberry Pi 4. Start and stop each track independently, or use a linked time-lapse with a common name and capture schedule. Each track exports its own MP4.
+- Save camera assignments and settings across reconnects and reboots. The two tested cameras kept their assignments when moved between ports or connected in reverse order. Serial-less identification was tested in simulation only.
+- Keep recording on the connected camera when the other drops out. Linked exports mark missing slots, and interrupted takes can be recovered after reboot.
+- Follow backup and rollback on a browser maintenance page while ShopCam pauses capture and prevents conflicting actions.
+
+The one-hour linked test saved 3,600 real frames per camera with zero missed slots. Simultaneous recording was tested for one hour. Continuous 24-hour recording has not been qualified. The clean factory image passed offline ARM64 tests, filesystem verification, and fresh-card acceptance. The production-signed update and rollback passed with a private on-device feed. Public-feed verification follows publication.
+
+See [installation](QUICK-START.md) and [tested hardware and limitations](HARDWARE.md).
+
 ## USB Public Beta 1
 
 The first public beta targets Raspberry Pi 4 Model B with a USB webcam. The ready-to-flash image supports Ethernet-first browser enrollment, Wi-Fi setup, live preview, JPEG snapshots, time-lapse recording, and local hardware H.264 MP4 rendering.

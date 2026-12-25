@@ -1,20 +1,24 @@
-"""Camera settings are exchanged with the sole µStreamer owner through the data directory."""
+"""Manage independent USB capture profiles and capture processes."""
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+import threading
 from uuid import uuid4
 from .camera import FrameReadError, UstreamerCamera
 from .recorder import OperationError
 
 CAMERA_HEALTH = Path('/run/voc-shopcam-camera/health.json')
+SECONDARY_DIR = 'camera-secondary'
+SECONDARY_HEALTH = CAMERA_HEALTH.with_name('secondary-health.json')
 MODE_KEYS = ('format', 'width', 'height', 'fps')
 
 
 class CaptureDiagnostics:
-    def __init__(self):
+    def __init__(self, lane=None):
+        self.lane = lane
         self.last_logged = {}
 
     def reject(self, reason, profile, camera, negotiated=None):
@@ -24,6 +28,8 @@ class CaptureDiagnostics:
         self.last_logged[reason] = now
         event = {"reason": reason, "requested": {key: profile.get(key) for key in
                   (*MODE_KEYS, 'rotation', 'horizontal', 'vertical')}, **camera.metadata}
+        if self.lane is not None:
+            event['camera'] = self.lane
         if 'grab_age' in camera.timing:
             event['frame_age_seconds'] = camera.timing['grab_age']
         if negotiated is not None:
@@ -61,16 +67,22 @@ def modes(text):
     return result
 
 
+def usb_parent(device):
+    endpoint = Path(device).resolve()
+    hardware = (Path('/sys/class/video4linux') / endpoint.name / 'device').resolve()
+    return next((part for part in (hardware, *hardware.parents)
+                 if (part/'idVendor').is_file() and (part/'idProduct').is_file()), endpoint)
+
+
 def inventory():
     devices = []
     stable_ids = sorted(Path('/dev/v4l/by-id').glob('usb-*-video-index*'))
     port_paths = sorted(Path('/dev/v4l/by-path').glob('*usb*-video-index*'))
     endpoints = set()
     for device in stable_ids + port_paths:
-        endpoint = device.resolve()
+        endpoint = usb_parent(device)
         if endpoint in endpoints:
             continue
-        endpoints.add(endpoint)
         try:
             caps = subprocess.run(['v4l2-ctl', '-d', str(device), '--list-formats-ext'],
                                   capture_output=True, text=True, timeout=3, check=True).stdout
@@ -80,22 +92,34 @@ def inventory():
             continue
         supported = modes(caps)
         if supported:
+            endpoints.add(endpoint)
             props = dict(line.split('=', 1) for line in properties.splitlines() if '=' in line)
             manufacturer = props.get('ID_VENDOR_FROM_DATABASE', props.get('ID_VENDOR', 'USB'))
             product = props.get('ID_MODEL_FROM_DATABASE', props.get('ID_V4L_PRODUCT', device.name))
             if (props.get('ID_VENDOR_ID'), props.get('ID_MODEL_ID')) == ('046d', '0990'):
                 manufacturer = 'Logitech'
                 product = 'QuickCam Pro 9000'
-            devices.append({"device": str(device), "manufacturer": manufacturer,
-                            "model": product,
+            serial = props.get('ID_SERIAL_SHORT')
+            alternatives = [path for path in port_paths if path.resolve() == device.resolve()]
+            fallback = str(alternatives[0]) if alternatives else str(device)
+            devices.append({"device": str(device) if serial else fallback, "manufacturer": manufacturer,
+                            "model": product, "_port": fallback,
+                            "_serial": (props.get('ID_VENDOR_ID'), props.get('ID_MODEL_ID'), serial),
                             "modes": supported})
+    for item in devices:
+        if sum(other["_serial"] == item["_serial"] for other in devices) > 1:
+            item["device"] = item["_port"]
+    for item in devices:
+        del item["_serial"], item["_port"]
     return devices
 
 
 class CameraSettings:
-    def __init__(self, root, synthetic=False):
+    def __init__(self, root, synthetic=False, *, secondary=False):
         self.root = root
         self.synthetic = synthetic
+        self.secondary = secondary
+        self.inventory_root = root.parent if secondary else root
         self.synthetic_mode = {"device": "synthetic", "format": "MJPEG", "width": 960, "height": 540, "fps": 5}
 
     def orientation(self):
@@ -105,12 +129,25 @@ class CameraSettings:
     def pending(self):
         return not self.synthetic and (self.root / 'camera-request.json').is_file()
 
+    def configured(self):
+        return self.synthetic or (self.root / 'camera-profile.json').is_file()
+
+    def name(self):
+        return read_json(self.root / 'camera-profile.json', {}).get('name') or (
+            'Camera 2' if self.secondary else 'Camera 1')
+
     def status(self):
         if self.synthetic:
             return {"devices": [{"device": "synthetic", "manufacturer": "ShopCam", "model": "Synthetic camera",
                                   "modes": [{k: v for k, v in self.synthetic_mode.items() if k != 'device'}]}],
                     "profile": read_json(self.root / 'camera-profile.json', self.synthetic_mode)}
-        return {"devices": read_json(self.root / 'camera-inventory.json', []),
+        devices = read_json(self.inventory_root / 'camera-inventory.json', [])
+        peer = (self.inventory_root if self.secondary else self.root / SECONDARY_DIR) / 'camera-profile.json'
+        peer_path = read_json(peer, {}).get('device')
+        if peer_path:
+            assigned = usb_parent(peer_path)
+            devices = [device for device in devices if usb_parent(device["device"]) != assigned]
+        return {"devices": devices,
                 "profile": read_json(self.root / 'camera-profile.json', {})}
 
     def apply(self, data):
@@ -124,6 +161,14 @@ class CameraSettings:
         if not any(device['device'] == data.get('device') and choice in device['modes'] for device in self.status()['devices']):
             raise OperationError('That camera mode is unavailable.')
         profile = choice | {key: data[key] for key in ('device', 'rotation', 'horizontal', 'vertical')}
+        saved = read_json(self.root / 'camera-profile.json', {})
+        if 'name' in data or 'name' in saved:
+            name = data.get('name', saved.get('name'))
+            if not isinstance(name, str) or len(name) > 50 or any(ord(value) < 32 for value in name):
+                raise OperationError('Use a camera name of up to 50 characters.')
+            if name.strip():
+                profile['name'] = name.strip()
+        self.root.mkdir(parents=True, exist_ok=True)
         if self.synthetic:
             write_json(self.root / 'camera-profile.json', profile)
             return
@@ -143,15 +188,15 @@ class CameraSettings:
         raise OperationError('Camera service is still checking the configuration.')
 
 
-def start_stream(profile):
+def start_stream(profile, port=8080):
     return subprocess.Popen(['/usr/bin/ustreamer', '--device', profile['device'], '--host', '127.0.0.1',
-                             '--port', '8080', '--format', profile['format'], '--resolution',
+                             '--port', str(port), '--format', profile['format'], '--resolution',
                              f"{profile['width']}x{profile['height']}", '--desired-fps', str(profile['fps']),
                              '--buffers', '3', '--device-timeout', '20'])
 
 
 def stop_stream(process):
-    if process.poll() is None:
+    if process is not None and process.poll() is None:
         process.terminate()
         try:
             process.wait(timeout=7)
@@ -163,7 +208,8 @@ def stop_stream(process):
 class CaptureHealth:
     """Allow the capture driver's own reconnect before recycling a live child."""
 
-    def __init__(self, now):
+    def __init__(self, now, *, lane=None):
+        self.lane = lane
         self.last_progress = now
         self.last_stamp = None
         self.healthy_since = None
@@ -190,7 +236,7 @@ class CaptureHealth:
                 self.recoveries += 1
                 self.restart_pending = False
                 self.last_recovery_unix = time.time()
-                print('Camera recovery: fresh frames after restart', flush=True)
+                self.log('Camera recovery: fresh frames after restart')
             if self.healthy_since is None:
                 self.healthy_since = now
             if now - self.healthy_since >= 60:
@@ -202,18 +248,22 @@ class CaptureHealth:
         if state != self.status:
             if self.status == 'fresh frames':
                 self.interruptions += 1
-            print(f'Camera health: {state}', flush=True)
+            self.log(f'Camera health: {state}')
             if timing:
-                print('Camera timing: ' + json.dumps(timing, sort_keys=True), flush=True)
+                data = timing | ({'camera': self.lane} if self.lane else {})
+                print('Camera timing: ' + json.dumps(data, sort_keys=True), flush=True)
             self.status = state
         if present and self.attempts < 3 and now - self.last_progress >= 30 * 2 ** self.attempts:
             self.attempts += 1
             self.restart_attempts += 1
             self.restart_pending = True
             self.last_progress = now
-            print(f'Camera recovery: restarting capture (attempt {self.attempts} of 3)', flush=True)
+            self.log(f'Camera recovery: restarting capture (attempt {self.attempts} of 3)')
             return True
         return False
+
+    def log(self, message):
+        print(f'{message} [{self.lane}]' if self.lane else message, flush=True)
 
     def summary(self):
         return {key: getattr(self, key) for key in ('status', 'interruptions', 'recoveries', 'restart_attempts',
@@ -236,9 +286,9 @@ def negotiated_mode(device):
     return mode
 
 
-def ready(process, profile, diagnostics=None):
+def ready(process, profile, diagnostics=None, port=8080):
     diagnostics = diagnostics if diagnostics is not None else CaptureDiagnostics()
-    camera = UstreamerCamera('http://127.0.0.1:8080/snapshot')
+    camera = UstreamerCamera(f'http://127.0.0.1:{port}/snapshot')
     until = time.monotonic() + 25
     previous = None
     while process.poll() is None and time.monotonic() < until:
@@ -265,56 +315,65 @@ def ready(process, profile, diagnostics=None):
     return False
 
 
-def change_stream(process, profile, selected, diagnostics=None):
+def change_stream(process, profile, selected, diagnostics=None, port=8080):
     hardware = ('device', 'width', 'height', 'fps', 'format')
-    if all(selected[key] == profile[key] for key in hardware):
+    if process is not None and all(selected[key] == profile.get(key) for key in hardware):
         return process, None
     stop_stream(process)
     try:
-        candidate = start_stream(selected)
+        candidate = start_stream(selected, port)
     except OSError:
         candidate = None
     if candidate is not None:
-        if ready(candidate, selected, diagnostics):
+        if ready(candidate, selected, diagnostics, port):
             return candidate, None
         stop_stream(candidate)
-    restored = start_stream(profile)
-    if ready(restored, profile, diagnostics):
+    if not profile:
+        return None, 'The selected camera did not become ready. Check its USB connection.'
+    restored = start_stream(profile, port)
+    if ready(restored, profile, diagnostics, port):
         return restored, 'The selected camera did not become ready. The previous working profile was restored.'
     return restored, 'The selected camera did not become ready. The previous profile was selected. Check its USB connection.'
 
 
-def supervise(root, default_device):
-    import signal
-
-    def terminate(_sig, _frame):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, terminate)
+def supervise_lane(root, default, peer, port, health_path, stopped, selection, scan=False):
     state = root / 'camera-profile.json'
     request = root / 'camera-request.json'
-    profile = read_json(state, {"device": default_device, "format": "MJPEG", "width": 960, "height": 720, "fps": 5,
-                                "rotation": 0, "horizontal": False, "vertical": False})
-    write_json(state, profile)
-    process = start_stream(profile)
-    camera = UstreamerCamera('http://127.0.0.1:8080/snapshot')
-    health = CaptureHealth(time.monotonic())
-    diagnostics = CaptureDiagnostics()
+    profile = read_json(state, default)
+    if profile and not state.exists():
+        write_json(state, profile)
+    process = None
+    camera = UstreamerCamera(f'http://127.0.0.1:{port}/snapshot')
+    lane = "primary" if scan else "secondary"
+    health = CaptureHealth(time.monotonic(), lane=lane)
+    diagnostics = CaptureDiagnostics(lane)
     last_scan = 0
-    next_probe = 0
+    next_probe = retry_after = 0
     try:
-        while process.poll() is None:
-            if time.monotonic() - last_scan >= 15:
-                write_json(root / 'camera-inventory.json', inventory())
+        while not stopped.is_set():
+            if scan and time.monotonic() - last_scan >= 15:
+                devices = inventory()
+                write_json(root / 'camera-inventory.json', devices)
+                if profile.get("device", "").startswith("/dev/video"):
+                    stable = next((item['device'] for item in devices
+                                   if Path(item['device']).resolve() == Path(profile['device']).resolve()), None)
+                    if stable:
+                        profile = profile | {"device": stable}
+                        write_json(state, profile)
                 last_scan = time.monotonic()
             change = read_json(request, None)
             if change:
                 prior_process = process
                 selected = change['profile']
-                process, error = change_stream(process, profile, selected, diagnostics)
-                if not error:
-                    profile = selected
-                    write_json(state, profile)
+                with selection:
+                    other = read_json(peer, {})
+                    if other.get('device') and usb_parent(other['device']) == usb_parent(selected['device']):
+                        error = 'That USB camera is already assigned to the other view.'
+                    else:
+                        process, error = change_stream(process, profile, selected, diagnostics, port)
+                        if not error:
+                            profile = selected
+                            write_json(state, profile)
                 write_json(root / 'camera-response.json', {'id': change['id'], 'error': error})
                 request.unlink()
                 if process is not prior_process:
@@ -322,8 +381,17 @@ def supervise(root, default_device):
                     health.last_stamp = health.healthy_since = None
                     health.attempts = 0
                     health.restart_pending = False
+            present = bool(profile.get('device')) and Path(profile['device']).exists()
+            if present and (process is None or process.poll() is not None) and time.monotonic() >= retry_after:
+                with selection:
+                    other = read_json(peer, {})
+                    if not other.get('device') or usb_parent(other['device']) != usb_parent(profile['device']):
+                        try:
+                            process = start_stream(profile, port)
+                        except OSError as error:
+                            print(f'Camera {port} failed to start: {error}', flush=True)
+                    retry_after = time.monotonic() + 4
             if time.monotonic() >= next_probe:
-                present = Path(profile['device']).exists()
                 stamp = None
                 if present:
                     try:
@@ -336,16 +404,48 @@ def supervise(root, default_device):
                 now = time.monotonic()
                 before = health.summary()
                 recover = health.observe(now, present, stamp, camera.timing if present else None)
-                if before != health.summary() and CAMERA_HEALTH.parent.is_dir():
-                    write_json(CAMERA_HEALTH, health.summary())
+                if (before != health.summary() or not health_path.exists()) and health_path.parent.is_dir():
+                    write_json(health_path, health.summary())
                 if recover:
                     stop_stream(process)
-                    process = start_stream(profile)
+                    process = None
+                    retry_after = time.monotonic()
                 next_probe = time.monotonic() + 2
-            time.sleep(0.3)
-        print(f'Camera capture exited with status {process.returncode}', flush=True)
+            stopped.wait(0.3)
     finally:
         stop_stream(process)
+
+
+def supervise(root, default_device):
+    import signal
+
+    stopped = threading.Event()
+    selection = threading.Lock()
+    secondary = root / SECONDARY_DIR
+    secondary.mkdir(exist_ok=True)
+    default = {"device": default_device, "format": "MJPEG", "width": 960, "height": 720, "fps": 5,
+               "rotation": 0, "horizontal": False, "vertical": False}
+    def worker(*args):
+        while not stopped.is_set():
+            try:
+                supervise_lane(*args)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                print(f'Camera {args[3]} supervisor failed: {error}', flush=True)
+                stopped.wait(4)
+    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    lanes = [
+        (root, default, secondary / 'camera-profile.json', 8080, CAMERA_HEALTH, stopped, selection, True),
+        (secondary, {}, root / 'camera-profile.json', 8081, SECONDARY_HEALTH, stopped, selection),
+    ]
+    threads = [threading.Thread(target=worker, args=lane) for lane in lanes]
+    for thread in threads:
+        thread.start()
+    try:
+        stopped.wait()
+    finally:
+        stopped.set()
+        for thread in threads:
+            thread.join()
 
 
 if __name__ == '__main__':

@@ -7,6 +7,7 @@ import subprocess
 RUNTIME = Path("/run/voc-shopcam-admin")
 SOCKET = RUNTIME / "control.sock"
 MAINTENANCE = RUNTIME / "maintenance"
+BACKUP_ACTIVE = Path("/run/voc-shopcam-backup-active")
 STATE = Path("/var/lib/voc-shopcam-admin/status.json")
 
 

@@ -1,0 +1,12 @@
+# While the recorder is stopped, Caddy serves a static response with no appliance data.
+@shopcam_backup file {
+    root /run
+    try_files /voc-shopcam-backup-active
+}
+handle @shopcam_backup {
+    header Content-Type "text/html; charset=utf-8"
+    header Cache-Control "no-store"
+    header Retry-After "3"
+    header X-ShopCam-Maintenance "1"
+    respond "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><meta http-equiv=\"refresh\" content=\"3;url=/system\"><title>Maintenance in progress | ShopCam</title></head><body><main><h1>Maintenance in progress</h1><p>ShopCam is saving or verifying a backup. Large recording libraries can take several minutes.</p><p>This page checks automatically. Leave the Raspberry Pi powered on.</p></main></body></html>" 503
+}

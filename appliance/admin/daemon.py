@@ -20,6 +20,7 @@ from diagnostic_journal import recent_events
 
 RUNTIME = Path("/run/voc-shopcam-admin")
 STATE = Path("/var/lib/voc-shopcam-admin")
+BACKUP_ACTIVE = Path("/run/voc-shopcam-backup-active")
 CONFIG = Path("/etc/voc-shopcam")
 PACKAGE = Path("/var/lib/voc-shopcam-releases")
 CURRENT = Path("/opt/voc-shopcam/current/VERSION")
@@ -198,7 +199,7 @@ def operate(action, fields, config, matched):
         elif action in ("backup", "rollback"):
             if action == "rollback":
                 local_access.prepare_rollback(fields.get("password"))
-            run("/bin/bash", str(CURRENT.parent / "maintenance/shopcam-appliance.sh"), action)
+            subprocess.run(["/bin/bash", str(CURRENT.parent / "maintenance/shopcam-appliance.sh"), action], check=True)
         elif action == "install":
             with TemporaryDirectory(dir=STATE) as path:
                 scratch = Path(path)
@@ -211,7 +212,7 @@ def operate(action, fields, config, matched):
                     name = f"ShopCam-Appliance-{manifest['version']}.tar.gz"
                     fetch_file(remote, source / name, manifest["size"], 120)
                 package = stage_package(source, manifest, scratch)
-                run("/bin/bash", str(package / "appliance/shopcam-appliance.sh"), "update")
+                subprocess.run(["/bin/bash", str(package / "appliance/shopcam-appliance.sh"), "update"], check=True)
                 health()
         message("complete", completed, action)
     except network.NetworkError as error:
@@ -299,6 +300,8 @@ def handle(fields):
             return network.profile(fields.get("uuid"))
     elif SETUP.is_file() != (action == "enroll"):
         return {"error": "Complete initial setup first." if SETUP.is_file() else "Initial setup is already complete."}
+    if BACKUP_ACTIVE.is_file():
+        return {"error": "ShopCam is undergoing maintenance."}
     if action == "check":
         with TemporaryDirectory(dir=STATE) as path:
             manifest, _, _ = release_manifest(PACKAGE, CONFIG, fields.get("channel"), Path(path))
