@@ -1,11 +1,20 @@
+from http.client import HTTPConnection
+from itertools import count
+import os
+import socket
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from shopcam import web
-from shopcam.camera_sharing import CameraSharing
+from shopcam.camera import Frame
+from shopcam.camera_sharing import CameraSharing, CameraStreamChannel, create_camera_server
+from waitress import wasyncore
 from shopcam.recorder import Recorder
 
 
@@ -108,6 +117,144 @@ class CameraSharingTests(unittest.TestCase):
         self.assertEqual(self.client.get(PRIMARY + "stream.mjpg", headers=PROXY).status_code, 503)
         web.SETUP.touch()
         self.assertEqual(self.client.get(PRIMARY + "snapshot.jpg", headers=PROXY).status_code, 404)
+
+    def test_stalled_socket_releases_slot_during_linked_recording(self):
+        self.check_stalled_viewer()
+
+    @unittest.skipUnless(os.environ.get("SHOPCAM_TEST_CADDY"), "Needs the appliance Caddy binary")
+    def test_stalled_viewer_through_appliance_proxy(self):
+        self.check_stalled_viewer(os.environ["SHOPCAM_TEST_CADDY"])
+
+    def check_stalled_viewer(self, caddy=None):
+        self.enterContext(patch.object(CameraStreamChannel, "WRITE_STALL_SECONDS", 1))
+        self.enterContext(patch.object(CameraSharing, "FRAME_INTERVAL", 0.03))
+        self.enterContext(patch.object(self.recorder, "_make_placeholder", return_value=b"fixture"))
+        payload = b"x" * (128 * 1024)
+        for feed in (self.feed, self.secondary):
+            sequence = count()
+            feed.current.side_effect = lambda sequence=sequence: (
+                Frame(payload, next(sequence), time.monotonic()), None)
+            feed.frame_for_slot.side_effect = lambda target, *_: (
+                Frame(b"fixture", 1, time.monotonic(), target))
+
+        self.recorder.start()
+        self.addCleanup(self.recorder.close)
+        self.enterContext(patch.object(self.recorder, "_render", return_value=1024))
+        take = self.recorder.start_linked("Socket fixture", 1, 15)
+        server = create_camera_server(self.app, host="127.0.0.1", port=0, threads=6,
+                                      outbuf_high_watermark=128 * 1024)
+        worker = threading.Thread(target=server.run, daemon=True)
+        worker.start()
+
+        def stop_server():
+            server.trigger.pull_trigger(lambda: wasyncore.close_all(server._map))
+            worker.join(5)
+            server.task_dispatcher.shutdown()
+
+        self.addCleanup(stop_server)
+        address = ("127.0.0.1", int(server.effective_port))
+        if caddy:
+            fixture = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                proxy_port = reservation.getsockname()[1]
+            snippet = Path(__file__).resolve().parents[1] / "appliance/shopcam-maintenance.caddy"
+            proxy = snippet.read_text().replace("127.0.0.1:8765", f"127.0.0.1:{address[1]}")
+            config = fixture / "Caddyfile"
+            config.write_text("{\n  admin off\n}\n"
+                              f"http://127.0.0.1:{proxy_port} {{\n  route {{\n"
+                              f"{proxy}\n  }}\n}}\n")
+            log = self.enterContext((fixture / "caddy.log").open("w+"))
+            process = subprocess.Popen([caddy, "run", "--config", str(config)],
+                                       stdout=log, stderr=subprocess.STDOUT)
+
+            def stop_proxy():
+                process.terminate()
+                process.wait(timeout=5)
+
+            self.addCleanup(stop_proxy)
+            address = ("127.0.0.1", proxy_port)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    with socket.create_connection(address, timeout=0.2):
+                        break
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        log.seek(0)
+                        self.fail(log.read())
+                    time.sleep(0.05)
+        headers = PROXY | {"Host": "127.0.0.1"}
+
+        def get(path):
+            connection = HTTPConnection(*address, timeout=5)
+            self.addCleanup(connection.close)
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            self.addCleanup(response.close)
+            return response
+
+        healthy = get(SECONDARY + "stream.mjpg")
+        self.assertEqual(healthy.status, 200)
+        observed = []
+        stop_reading = threading.Event()
+
+        def read_healthy():
+            while not stop_reading.is_set():
+                data = healthy.read(65536)
+                if not data:
+                    break
+                observed.append(data.count(b"--shopcam"))
+
+        reader = threading.Thread(target=read_healthy, daemon=True)
+        reader.start()
+        self.addCleanup(reader.join, 5)
+        self.addCleanup(stop_reading.set)
+
+        with socket.socket() as stalled:
+            stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            stalled.settimeout(5)
+            stalled.connect(address)
+            stalled.sendall((f"GET {PRIMARY}stream.mjpg HTTP/1.1\r\n"
+                             f"Host: 127.0.0.1\r\nX-ShopCam-Origin: {ORIGIN}\r\n\r\n").encode())
+            self.assertIn(b"200 OK", stalled.recv(256))
+            limited = get(PRIMARY + "stream.mjpg")
+            self.assertEqual(limited.status, 503)
+            limited.read()
+
+            deadline = time.monotonic() + 20
+            while True:
+                replacement = get(PRIMARY + "stream.mjpg")
+                if replacement.status == 200:
+                    break
+                self.assertEqual(replacement.status, 503)
+                replacement.read()
+                replacement.close()
+                self.assertLess(time.monotonic(), deadline, "stalled viewer retained its slot")
+                time.sleep(0.1)
+            self.assertIn(b"--shopcam", replacement.read(256))
+            replacement.close()
+            before = sum(observed)
+            while sum(observed) <= before:
+                self.assertLess(time.monotonic(), deadline, "healthy viewer did not keep streaming")
+                time.sleep(0.05)
+            self.assertTrue(reader.is_alive())
+            with self.recorder.lock:
+                previous_slot = self.recorder.linked["slot"]
+            while True:
+                with self.recorder.lock:
+                    self.assertEqual(self.recorder.linked["id"], take)
+                    if self.recorder.linked["slot"] > previous_slot:
+                        break
+                self.assertLess(time.monotonic(), deadline, "linked recording stopped advancing")
+                time.sleep(0.05)
+            with self.recorder.lock:
+                rows = self.recorder.db.execute(
+                    "SELECT frames, missing_slots FROM recordings WHERE session_id=?", (take,)).fetchall()
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertGreater(row["frames"], 0)
+                self.assertEqual(row["missing_slots"], 0)
 
     def test_shared_byte_budget_refills(self):
         with patch("shopcam.camera_sharing.time.monotonic", return_value=10) as clock:

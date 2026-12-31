@@ -2,6 +2,47 @@
 import threading
 import time
 
+from waitress.channel import ClientDisconnected, HTTPChannel
+from waitress.server import create_server
+
+
+class CameraStreamChannel(HTTPChannel):
+    """Bound Waitress backpressure for the two long-lived camera routes."""
+
+    STREAM_PATHS = ("/camera/primary/stream.mjpg", "/camera/secondary/stream.mjpg")
+    WRITE_STALL_SECONDS = 10
+
+    def _flush_outbufs_below_high_watermark(self):
+        if not self.requests or self.requests[0].path not in self.STREAM_PATHS:
+            return super()._flush_outbufs_below_high_watermark()
+
+        with self.outbuf_lock:
+            pending = self.total_outbufs_len
+            deadline = time.monotonic() + self.WRITE_STALL_SECONDS
+            while self.connected and self.total_outbufs_len > self.adj.outbuf_high_watermark:
+                _, failed = self._flush_exception(self._flush_some, do_close=False)
+                if failed:
+                    self.server.pull_trigger()
+                    raise ClientDisconnected
+                if self.total_outbufs_len <= self.adj.outbuf_high_watermark:
+                    return
+                if self.total_outbufs_len < pending:
+                    pending = self.total_outbufs_len
+                    deadline = time.monotonic() + self.WRITE_STALL_SECONDS
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.will_close = True
+                    self.server.pull_trigger()
+                    raise ClientDisconnected
+                self.server.pull_trigger()
+                self.outbuf_lock.wait(remaining)
+
+
+def create_camera_server(app, **settings):
+    server = create_server(app, **settings)
+    server.channel_class = CameraStreamChannel
+    return server
+
 
 class CameraSharing:
     # Waitress has six workers. Keep at least four available for short requests.

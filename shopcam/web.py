@@ -19,7 +19,7 @@ from waitress import serve
 
 from .camera import CameraFeed, SyntheticCamera, UstreamerCamera
 from .camera_settings import CameraSettings, SECONDARY_DIR, SECONDARY_HEALTH, read_json
-from .camera_sharing import CameraSharing
+from .camera_sharing import CameraSharing, create_camera_server
 from .local_sessions import Sessions
 from .network_mjpeg import CameraSource
 from .recorder import FPS, INTERVALS, PLAYBACK_RATES, OperationError, Recorder
@@ -894,7 +894,7 @@ def main():
     try:
         serve(create_app(recorder, camera_settings, args.public_ca, secondary_settings=secondary_settings),
               host="127.0.0.1", port=args.port, threads=6,
-              outbuf_high_watermark=2 * 1024 * 1024)
+              outbuf_high_watermark=2 * 1024 * 1024, _server=create_camera_server)
     finally:
         recorder.close()
 
