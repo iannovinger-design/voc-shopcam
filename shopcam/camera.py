@@ -92,6 +92,10 @@ class UstreamerCamera:
     max_age = 2
     max_bytes = 8 * 1024 * 1024
 
+    @staticmethod
+    def capture_time(grab_timestamp):
+        return grab_timestamp
+
     def __init__(self, url):
         parsed = urlsplit(url)
         if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1"
@@ -215,11 +219,15 @@ class CameraFeed:
         self.thread = threading.Thread(target=self._sample, name="camera-feed", daemon=True)
 
     def start(self):
+        if hasattr(self.provider, "start"):
+            self.provider.start()
         self.thread.start()
 
     def close(self):
         self.stopped.set()
         self.thread.join()
+        if hasattr(self.provider, "close"):
+            self.provider.close()
 
     def invalidate(self):
         with self.lock:
@@ -242,7 +250,8 @@ class CameraFeed:
                 revision = self.revision
             try:
                 new_token, jpeg = self.provider.read()
-                captured = new_token if isinstance(self.provider, UstreamerCamera) else ustreamer_now()
+                timestamp = getattr(self.provider, "capture_time", None)
+                captured = timestamp(new_token) if timestamp else ustreamer_now()
                 orientation = self.orientation() if self.orientation else (0, False, False)
                 new_token = new_token, orientation, revision
                 if new_token != token and any(orientation):
@@ -253,7 +262,7 @@ class CameraFeed:
                     if new_token != token:
                         sequence += 1
                         available = ustreamer_now()
-                        capture = captured if buffering or isinstance(self.provider, UstreamerCamera) else None
+                        capture = captured if buffering or timestamp else None
                         self.latest = Frame(jpeg, sequence, time.monotonic(), capture, available)
                         if buffering:
                             self.history.append(self.latest)

@@ -3,6 +3,7 @@ import hashlib
 import hmac
 from io import BytesIO
 import logging
+import re
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import secrets
 import shutil
 import signal
 import sqlite3
+import threading
 import time
 
 from flask import Flask, Response, abort, g, jsonify, make_response, redirect, render_template, request, send_file
@@ -18,6 +20,7 @@ from waitress import serve
 from .camera import CameraFeed, SyntheticCamera, UstreamerCamera
 from .camera_settings import CameraSettings, SECONDARY_DIR, SECONDARY_HEALTH, read_json
 from .local_sessions import Sessions
+from .network_mjpeg import CameraSource
 from .recorder import FPS, INTERVALS, PLAYBACK_RATES, OperationError, Recorder
 from .release_info import release_info
 from .snapshots import snapshot_name
@@ -29,6 +32,7 @@ LOCAL_ACCOUNT = STATE.with_name("local-account.json")
 TRANSPORT = STATE.with_name("transport.json")
 SETUP_ENDPOINTS = {"setup_page", "setup_action", "static", "ca_download", "system_status", "status",
                    "preview", "camera_config", "apply_camera", "start_capture", "stop_capture", "video"}
+MAX_UPDATE_BUNDLE = 256 * 1024 * 1024 + 32768
 
 
 def maintenance_in_progress():
@@ -54,6 +58,7 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
     release = release_info()
     system = SystemStatus(release["version"])
     sessions = Sessions()
+    upload_lock = threading.Lock()
 
     def enrollment_open():
         return SETUP.is_file() and not os.path.lexists(LOCAL_ACCOUNT)
@@ -76,6 +81,31 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
             abort(503)
         response.set_cookie(g.cookie, identifier, httponly=True, samesite="Strict", secure=g.secure)
         return response
+
+    def integration_access():
+        return recorder.db.execute(
+            "SELECT token_hash, recording_control FROM integration_access WHERE id = 1"
+        ).fetchone()
+
+    def integration_gate():
+        origin = request.headers.get("X-ShopCam-Origin", "")
+        secure = origin.startswith("https://")
+        mode = transport()
+        if (not LOCAL_INSTALL.is_file() or enrollment_open()
+                or not origin.startswith(("http://", "https://"))
+                or (secure and mode == "http") or (not secure and mode == "https")):
+            abort(403)
+        authorization = request.headers.get("Authorization", "")
+        match = re.fullmatch(r"(?i:Bearer) ([A-Za-z0-9_-]{43})", authorization)
+        with recorder.lock:
+            access = integration_access()
+            if match and access and hmac.compare_digest(
+                    access["token_hash"], hashlib.sha256(match[1].encode("ascii")).hexdigest()):
+                g.integration = access
+                return None
+        return jsonify(error="A valid ShopCam integration token is required."), 401, {
+            "WWW-Authenticate": 'Bearer realm="ShopCam Integrations"'
+        }
 
     def session_gate():
         origin = request.headers.get("X-ShopCam-Origin", "")
@@ -109,6 +139,11 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
 
     @app.before_request
     def protect_writes():
+        if (request.endpoint, request.method) in (
+                ("integration_status", "GET"), ("integration_preview", "GET"),
+                ("integration_start", "POST"), ("integration_stop", "POST")):
+            # The exact integration handlers authorize under the recorder lock.
+            return None
         local = LOCAL_INSTALL.is_file()
         if local:
             blocked = session_gate()
@@ -153,12 +188,113 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
             fingerprint = hashlib.sha256(public_ca.read_bytes()).hexdigest()
         return render_template("settings.html", token=page_token(), page=page, fingerprint=fingerprint,
                                camera_id=camera_id() if page == "camera" else "primary",
-                               dual_available=dual_available())
+                               dual_available=dual_available(), second_slot=secondary_settings is not None)
 
     @app.get("/system")
     def system_page():
-        return render_template("system.html", token=page_token(),
+        with recorder.lock:
+            access = integration_access()
+        return render_template("system.html", token=page_token(), integration_enabled=access is not None,
+                               integration_control=bool(access and access["recording_control"]),
                                transport=transport() if LOCAL_INSTALL.is_file() else "")
+
+    @app.get("/api/integration/status")
+    def integration_status():
+        with recorder.lock:
+            blocked = integration_gate()
+            if blocked is not None:
+                return blocked
+            cameras = {
+                lane: {"ready": camera.current()[0] is not None, "active": lane in recorder.active_cameras}
+                for lane, camera in recorder.cameras.items()
+            }
+            return jsonify(cameras=cameras, dual_available=dual_available(),
+                           linked_active=bool(recorder.linked),
+                           recording_control=bool(g.integration["recording_control"]))
+
+    def integration_control_gate():
+        blocked = integration_gate()
+        if blocked is not None:
+            return blocked
+        if not g.integration["recording_control"]:
+            return jsonify(error="Integration recording control is disabled."), 403
+        if maintenance_in_progress():
+            raise OperationError("ShopCam is undergoing maintenance.")
+        return None
+
+    @app.post("/api/integration/recordings/start")
+    def integration_start():
+        with recorder.lock:
+            blocked = integration_control_gate()
+            if blocked is not None:
+                return blocked
+            target = payload().get("target")
+            if target not in ("primary", "secondary", "linked"):
+                abort(400)
+            lanes = ("primary", "secondary") if target == "linked" else (target,)
+            if any(lane not in recorder.cameras for lane in lanes):
+                raise OperationError("Choose an available camera.")
+            if any(camera_configs[lane] and camera_configs[lane].pending() for lane in lanes):
+                raise OperationError("Wait for camera configuration to finish.")
+            name = "PiLight recording"
+            interval, fps = recorder.settings["interval"], recorder.settings["fps"]
+            if target == "linked":
+                identifier = recorder.start_linked(name, interval, fps)
+                active = recorder.linked
+            else:
+                identifier = recorder.start_capture(name, interval, fps, target)
+                active = recorder.active_cameras[target]
+            active["integration_owner"] = g.integration["token_hash"]
+            return jsonify(id=identifier), 201
+
+    @app.post("/api/integration/recordings/stop")
+    def integration_stop():
+        with recorder.lock:
+            blocked = integration_control_gate()
+            if blocked is not None:
+                return blocked
+            data = payload()
+            target, identifier = data.get("target"), data.get("id")
+            if target not in ("primary", "secondary", "linked") or not isinstance(identifier, str) or not re.fullmatch(
+                    r"[0-9a-f]{32}", identifier):
+                abort(400)
+            active = recorder.linked if target == "linked" else recorder.active_cameras.get(target)
+            if (not active or active["id"] != identifier
+                    or active.get("integration_owner") != g.integration["token_hash"]):
+                raise OperationError("That integration recording is no longer active or owned by this token.")
+            if target == "linked":
+                recorder.stop_linked(identifier)
+            else:
+                recorder.stop_capture(identifier)
+            return "", 204
+
+    @app.post("/api/system/integrations")
+    def manage_integration():
+        if not LOCAL_INSTALL.is_file():
+            abort(404)
+        data = payload()
+        action = data.get("action")
+        control = data.get("recording_control", False)
+        if action not in ("generate", "revoke", "scope") or type(control) is not bool:
+            abort(400)
+        with recorder.lock, recorder.db:
+            existing = integration_access()
+            if control and not (existing and existing["recording_control"]):
+                raise OperationError("New PiLight integration tokens are preview-only.")
+            if action == "revoke":
+                recorder.db.execute("DELETE FROM integration_access WHERE id = 1")
+                return jsonify(enabled=False)
+            if action == "scope":
+                if existing is None:
+                    raise OperationError("Enable integration access first.")
+                recorder.db.execute("UPDATE integration_access SET recording_control = ? WHERE id = 1", (control,))
+                return jsonify(enabled=True, recording_control=control)
+            secret = secrets.token_urlsafe(32)
+            digest = hashlib.sha256(secret.encode("ascii")).hexdigest()
+            recorder.db.execute(
+                "INSERT OR REPLACE INTO integration_access (id, token_hash, recording_control) VALUES (1, ?, ?)",
+                (digest, control))
+            return jsonify(enabled=True, token=secret, recording_control=control)
 
     @app.get("/system/network")
     def network_page():
@@ -280,10 +416,13 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
     def system_report():
         snapshot = recorder.snapshot()
         camera_health = recorder.camera.frame_status()
-        try:
-            camera_health.update(json.loads(Path("/run/voc-shopcam-camera/health.json").read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError):
-            pass
+        if not getattr(camera_settings, "source", None) or not camera_settings.network_profile():
+            try:
+                camera_health.update(json.loads(Path("/run/voc-shopcam-camera/health.json").read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError):
+                pass
+        secondary_network = getattr(secondary_settings, "source", None) and secondary_settings.network_profile()
+        secondary_health = {} if secondary_network else read_json(SECONDARY_HEALTH, {})
         try:
             operation = json.loads(STATE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -291,7 +430,7 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
         return {**system.sample(), "release": release, "camera_ready": snapshot["camera"]["ready"],
                 "camera_health": camera_health,
                 **({"secondary_camera_health": recorder.cameras["secondary"].frame_status() |
-                    read_json(SECONDARY_HEALTH, {})} if dual_available() else {}),
+                    secondary_health} if dual_available() else {}),
                 "storage": snapshot["storage"],
                 "busy": bool(snapshot["active"] or snapshot["configuring_camera"] or maintenance_in_progress()
                              or any(row["state"] in ("queued", "rendering") for row in snapshot["recordings"])),
@@ -332,6 +471,52 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
         if not LOCAL_INSTALL.is_file():
             abort(404)
         return admin_request("diagnostic_journal", {})
+
+    @app.post("/api/system/update-upload")
+    def upload_update():
+        if not LOCAL_INSTALL.is_file() or enrollment_open():
+            abort(404)
+        with recorder.lock:
+            state = recorder.snapshot()
+            if (state["active"] or state["configuring_camera"]
+                    or any(item["state"] in ("queued", "rendering") for item in state["recordings"])):
+                raise OperationError("Finish recording, rendering or camera configuration before updating.")
+        if not upload_lock.acquire(blocking=False):
+            raise OperationError("An update upload is already in progress.")
+        staged = None
+        accepted = False
+        try:
+            request.max_content_length = MAX_UPDATE_BUNDLE + 65536
+            uploaded = request.files.get("bundle")
+            password = request.form.get("password", "")
+            if uploaded is None or not password or len(password) > 1024:
+                return jsonify(error="Choose a signed update bundle and enter your current password."), 400
+            root = recorder.root / "update-uploads"
+            root.mkdir(mode=0o700, exist_ok=True)
+            for pending in root.iterdir():
+                if (len(pending.name) == 32 and all(char in "0123456789abcdef" for char in pending.name)
+                        and time.time() - pending.lstat().st_mtime > 15 * 60):
+                    pending.unlink()
+            if any(root.iterdir()):
+                raise OperationError("Another staged update is pending. Check maintenance status.")
+            identifier = secrets.token_hex(16)
+            staged = root / identifier
+            size = 0
+            with staged.open("xb") as stream:
+                for chunk in iter(lambda: uploaded.stream.read(1024 * 1024), b""):
+                    size += len(chunk)
+                    if size > MAX_UPDATE_BUNDLE:
+                        return jsonify(error="The update bundle is too large."), 413
+                    stream.write(chunk)
+            result = request_admin("upload_install", confirmed=True, password=password, upload_id=identifier)
+            accepted = result.get("accepted") is True
+            return jsonify(result), 202 if accepted else 400
+        except (OSError, ValueError):
+            return jsonify(error="Could not stage the update. Check available storage and maintenance status."), 503
+        finally:
+            if staged is not None and not accepted:
+                staged.unlink(missing_ok=True)
+            upload_lock.release()
 
     @app.post("/api/system/operation")
     def admin_action():
@@ -403,13 +588,16 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
         settings = camera_configs[lane]
         if settings is None:
             abort(404)
+        data = payload()
+        if data.get("source") == "network" and (not LOCAL_INSTALL.is_file() or SETUP.is_file()):
+            abort(403)
         flag = "configuring_camera" if lane == "primary" else "configuring_secondary"
         with recorder.lock:
             if lane in recorder.active_cameras or recorder.configuring(lane) or settings.pending() or maintenance_in_progress():
                 raise OperationError("Finish recording or wait for the camera change before applying settings.")
             setattr(recorder, flag, True)
         try:
-            settings.apply(payload())
+            settings.apply(data)
         finally:
             with recorder.lock:
                 recorder.cameras[lane].invalidate()
@@ -442,12 +630,23 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
     def status():
         return jsonify(recorder.snapshot() | {"dual_available": dual_available()})
 
-    @app.get("/api/preview.jpg")
-    def preview():
-        frame, error = recorder.cameras[camera_id()].current()
+    def cached_preview(lane):
+        frame, error = recorder.cameras[lane].current()
         if not frame:
             return jsonify(error=error), 503
         return Response(frame.jpeg, mimetype="image/jpeg", headers={"X-Frame-Sequence": str(frame.sequence)})
+
+    @app.get("/api/preview.jpg")
+    def preview():
+        return cached_preview(camera_id())
+
+    @app.get("/api/integration/preview.jpg")
+    def integration_preview():
+        with recorder.lock:
+            blocked = integration_gate()
+            if blocked is not None:
+                return blocked
+            return cached_preview(camera_id())
 
     @app.get("/api/snapshots")
     def snapshot_library():
@@ -608,6 +807,8 @@ def main():
     try:
         provider = SyntheticCamera() if args.camera == "synthetic" else UstreamerCamera(args.snapshot_url)
         camera_settings = CameraSettings(args.data, synthetic=args.camera == "synthetic")
+        if args.camera != "synthetic":
+            provider = CameraSource(provider, camera_settings)
         secondary_settings = None
         secondary = None
         labels = None
@@ -615,9 +816,11 @@ def main():
             secondary_settings = CameraSettings(args.data / SECONDARY_DIR, synthetic=args.camera == "synthetic", secondary=True)
             second_provider = (SyntheticCamera() if args.camera == "synthetic"
                                else UstreamerCamera("http://127.0.0.1:8081/snapshot"))
+            if args.camera != "synthetic":
+                second_provider = CameraSource(second_provider, secondary_settings)
             secondary = CameraFeed(second_provider, orientation=secondary_settings.orientation,
                                    buffered=True, enabled=secondary_settings.configured)
-            labels = {"primary": lambda: camera_settings.name() if secondary_settings.configured() else provider.label,
+            labels = {"primary": lambda: camera_settings.name() if secondary_settings.configured() or camera_settings.network_profile() else provider.label,
                       "secondary": secondary_settings.name}
         primary = CameraFeed(provider, orientation=camera_settings.orientation,
                              buffered=secondary_settings.configured if secondary_settings else False)

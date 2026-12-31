@@ -57,7 +57,7 @@ def version(value):
 
 
 def verified_manifest(source, key, channel, scratch):
-    if channel not in ("stable", "beta"):
+    if channel not in ("stable", "beta", "development"):
         raise ValueError("Unknown release channel.")
     document = scratch / "manifest.json"
     signature = scratch / "manifest.sig"
