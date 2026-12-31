@@ -120,20 +120,25 @@ class CameraSettings:
         self.synthetic = synthetic
         self.secondary = secondary
         self.inventory_root = root.parent if secondary else root
+        self.source = None
+        self.network_path = root / 'network-camera.json'
         self.synthetic_mode = {"device": "synthetic", "format": "MJPEG", "width": 960, "height": 540, "fps": 5}
 
     def orientation(self):
-        active = read_json(self.root / 'camera-profile.json', {})
+        active = self.network_profile() or read_json(self.root / 'camera-profile.json', {})
         return active.get('rotation', 0), active.get('horizontal', False), active.get('vertical', False)
 
     def pending(self):
         return not self.synthetic and (self.root / 'camera-request.json').is_file()
 
     def configured(self):
-        return self.synthetic or (self.root / 'camera-profile.json').is_file()
+        return self.synthetic or bool(self.network_profile()) or (self.root / 'camera-profile.json').is_file()
+
+    def network_profile(self):
+        return read_json(self.network_path, {}) if self.source else {}
 
     def name(self):
-        return read_json(self.root / 'camera-profile.json', {}).get('name') or (
+        return (self.network_profile() or read_json(self.root / 'camera-profile.json', {})).get('name') or (
             'Camera 2' if self.secondary else 'Camera 1')
 
     def status(self):
@@ -147,14 +152,43 @@ class CameraSettings:
         if peer_path:
             assigned = usb_parent(peer_path)
             devices = [device for device in devices if usb_parent(device["device"]) != assigned]
-        return {"devices": devices,
-                "profile": read_json(self.root / 'camera-profile.json', {})}
+        usb = read_json(self.root / 'camera-profile.json', {})
+        return {"devices": devices, "profile": usb, "network": self.network_profile(),
+                "network_supported": self.source is not None}
 
     def apply(self, data):
         keys = MODE_KEYS
         if (type(data.get('rotation')) is not int or data['rotation'] not in (0, 90, 180, 270)
                 or any(type(data.get(key)) is not bool for key in ('horizontal', 'vertical'))):
             raise OperationError('Use an available rotation and flip setting.')
+        if data.get("source") == "network":
+            from .network_mjpeg import NETWORK_SELECTION, source_endpoint
+
+            if self.source is None:
+                raise OperationError("Network cameras are unavailable in this environment.")
+            name = data.get("name", "")
+            if not isinstance(name, str) or len(name) > 50 or any(ord(char) < 32 for char in name):
+                raise OperationError("Use a camera name of up to 50 characters.")
+            url = data.get("url")
+            try:
+                endpoint = source_endpoint(url)
+            except ValueError:
+                raise OperationError("Enter a valid local HTTP MJPEG URL using the camera’s private IPv4 address.") from None
+            profile = {key: data[key] for key in ("rotation", "horizontal", "vertical")}
+            profile.update(url=url, name=name.strip())
+            peer = self.inventory_root if self.secondary else self.root / SECONDARY_DIR
+            self.root.mkdir(parents=True, exist_ok=True)
+            with NETWORK_SELECTION:
+                other = read_json(peer / "network-camera.json", {})
+                if other and source_endpoint(other.get("url")) == endpoint:
+                    raise OperationError("That network stream is already assigned to the other camera.")
+                try:
+                    self.source.select_network(profile)
+                except ValueError as error:
+                    raise OperationError(str(error)) from None
+                except OSError:
+                    raise OperationError("Could not save the network camera settings.") from None
+            return
         choice = {key: data.get(key) for key in keys}
         if any(type(choice[k]) is not int for k in keys[1:]):
             raise OperationError('Select a supported camera mode.')
@@ -183,6 +217,8 @@ class CameraSettings:
             if response.get('id') == change:
                 if response.get('error'):
                     raise OperationError(response['error'])
+                if self.source:
+                    self.source.select_usb()
                 return
             time.sleep(0.2)
         raise OperationError('Camera service is still checking the configuration.')

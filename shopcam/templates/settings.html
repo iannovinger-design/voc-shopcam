@@ -26,11 +26,18 @@
       </section>
       <section class="panel settings-body">
         <form id="settings-form">
-          {% if dual_available %}<label>Camera name<input id="camera-name" maxlength="50" placeholder="{{ 'Camera 2' if camera_id == 'secondary' else 'Camera 1' }}"></label>{% endif %}
+          <label>Camera name<input id="camera-name" maxlength="50" placeholder="{{ 'Camera 2' if camera_id == 'secondary' else 'Camera 1' }}"></label>
+          <label id="camera-source-row" hidden>Source<select id="camera-source"><option value="usb">USB camera</option><option value="network">Network MJPEG</option></select></label>
+          <div id="network-camera-fields" hidden>
+            <label>MJPEG stream URL<input type="url" id="camera-url" maxlength="2048" placeholder="http://192.168.1.20:8080/?action=stream"></label>
+            <p class="muted">Use the camera’s local HTTP stream address. Close other viewers if the camera allows one connection.</p>
+          </div>
+          <div id="usb-camera-fields">
           <label>USB camera<select id="device"></select></label>
           <label>Capture format<select id="format"></select></label>
           <label>Resolution<select id="resolution"></select></label>
           <label>Camera frame rate<select id="fps"></select></label>
+          </div>
           <label>Rotation<select id="rotation">
             <option value="0">0°</option><option value="90">90° clockwise</option>
             <option value="180">180°</option><option value="270">270° clockwise</option>
@@ -40,6 +47,7 @@
           <p class="muted" id="camera-lock" hidden>Finish the current recording or camera change before applying settings.</p>
           <button class="primary" id="save" disabled>Apply camera settings</button>
         </form>
+        {% if second_slot and camera_id == 'primary' %}<p><a href="/settings/camera?camera=secondary">Configure Camera 2</a></p>{% endif %}
       </section>
     </div>
     {% elif page == 'storage' %}

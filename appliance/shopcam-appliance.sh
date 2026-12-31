@@ -11,6 +11,7 @@ backup_active=/run/voc-shopcam-backup-active
 state=/var/lib/voc-shopcam
 services=(voc-shopcam-camera.service voc-shopcam.service voc-shopcam-https.service)
 phase=20
+gateway_recovery_copy=
 
 report_failure() {
     logger -t voc-shopcam-install -- "Maintenance failed in phase $phase" || true
@@ -86,9 +87,12 @@ point_release() {
     mv -Tf "$root/$link.new" "$root/$link"
 }
 
-wait_camera() {
+wait_recorder() {
     for ((attempt=0; attempt<45; attempt++)); do
-        if curl --fail --silent --max-time 2 http://127.0.0.1:8765/api/preview.jpg -o /dev/null; then return; fi
+        if curl --fail --silent --max-time 2 http://127.0.0.1:8765/api/status |
+            python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(not (isinstance(s.get("recordings"),list) and isinstance(s.get("camera",{}).get("ready"),bool)))' 2>/dev/null; then
+            return
+        fi
         sleep 2
     done
     return 1
@@ -127,10 +131,40 @@ write_backup() {
     printf 'Verified backup: %s\n' "$destination"
 }
 
+known_gateway_snippet() {
+    local digest
+    [[ -f $1 && ! -L $1 ]] || return 1
+    digest=$(sha256sum -- "$1") || return
+    case "${digest%% *}" in
+        c458d19c22106b8cc6f58fbc0dd5d1c4c5f591d326e25778a1ed45115cab4048|\
+        9e00cee5583842ac0fe7abcd0c23673332f516c8b044a8bace6259f8ab826a65|\
+        4a49542f83ce0bf83c2410e3a6501a8e896804afc7c3d83be1b145089a67f6a6) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+gateway_layout() {
+    local live="$config/Caddyfile" snippet="$config/shopcam-maintenance.caddy" digest
+    [[ -f $live && ! -L $live ]] || return 1
+    digest=$(sed 's/\r$//' "$live" | sha256sum) || return
+    case "${digest%% *}" in
+        ccb1a895fa3c69931b2b9618246bb6f1504751a49426720bf2aa8bc9170788dc)
+            if [[ -e $snippet || -L $snippet ]]; then known_gateway_snippet "$snippet" || return 1; fi
+            printf 'legacy\n' ;;
+        6448c717534f0bf70c172da3e239b86ffaead760dc44b4b7643ed1e899c82040)
+            known_gateway_snippet "$snippet" || return 1
+            printf 'imported\n' ;;
+        *) return 1 ;;
+    esac
+}
+
 install_maintenance_gateway() {
-    local live="$config/Caddyfile" snippet="$config/shopcam-maintenance.caddy" saved
-    local import_line="    import /etc/voc-shopcam/shopcam-maintenance.caddy"
-    if grep -Fxq "$import_line" "$live" && cmp -s "$source_dir/shopcam-maintenance.caddy" "$snippet"; then
+    local wanted=$1 live="$config/Caddyfile" snippet="$config/shopcam-maintenance.caddy" saved
+    local import_line="    import /etc/voc-shopcam/shopcam-maintenance.caddy" layout
+    layout=$(gateway_layout) || return 1
+    if [[ $wanted == legacy && $layout == legacy ]]; then return 0; fi
+    if [[ $wanted != legacy ]]; then known_gateway_snippet "$wanted" || return 1; fi
+    if grep -Fxq "$import_line" "$live" && cmp -s "$wanted" "$snippet"; then
         return 0
     fi
     # Fresh images already include the snippet. Migrate only the known local install template.
@@ -140,11 +174,15 @@ install_maintenance_gateway() {
         { [[ -e $snippet ]] && ! cp -a "$snippet" "$saved/snippet"; }; then
         return 1
     fi
-    if install -m 0644 "$source_dir/shopcam-maintenance.caddy" "$snippet" &&
-        { grep -Fxq "$import_line" "$live" ||
-            { cp -a "$live" "$saved/updated" &&
-              awk -v line="$import_line" '{ print } $0 == "(shopcam_local_proxy) {" { print line }' "$live" > "$saved/updated" &&
-              mv -T "$saved/updated" "$live"; }; } &&
+    if { [[ $wanted == legacy ]] || install -m 0644 "$wanted" "$snippet"; } &&
+        cp -a "$live" "$saved/updated" &&
+        awk -v line="$import_line" -v legacy="$wanted" '
+            { sub(/\r$/, "") }
+            $0 == line { next }
+            { print }
+            $0 == "(shopcam_local_proxy) {" && legacy != "legacy" { print line }
+        ' "$live" > "$saved/updated" &&
+        mv -T "$saved/updated" "$live" &&
         /usr/bin/caddy adapt --config "$live" --adapter caddyfile >/dev/null &&
         systemctl restart voc-shopcam-https.service; then
         rm -f "$saved/Caddyfile" "$saved/snippet"
@@ -153,7 +191,7 @@ install_maintenance_gateway() {
     fi
     mv -T "$saved/Caddyfile" "$live"
     if [[ -e $saved/snippet ]]; then mv -T "$saved/snippet" "$snippet"; else rm -f "$snippet"; fi
-    systemctl start voc-shopcam-https.service || true
+    systemctl restart voc-shopcam-https.service || return 1
     rmdir "$saved" 2>/dev/null || true
     return 1
 }
@@ -165,6 +203,7 @@ end_backup_window() {
         systemctl start "${services[@]}" || printf 'ShopCam: Service recovery requires review.\n' >&2
     fi
     rm -f -- "$backup_active"
+    if [[ -n $gateway_recovery_copy ]]; then rm -f -- "$gateway_recovery_copy"; fi
     exit "$result"
 }
 
@@ -216,10 +255,27 @@ repair_local_hostname() {
 }
 
 maintenance() {
-    local operation=$1 previous candidate
+    local operation=$1 previous candidate layout target_gateway recovery_gateway
     test -L "$root/current"
     previous=$(readlink -f "$root/current")
     require_idle
+    if [[ $operation != backup ]]; then
+        phase=22
+        layout=$(gateway_layout) || die 'The gateway is not a supported ShopCam layout. Keep the installed release and check the system journal.'
+        if [[ $layout == legacy && $(cat "$previous/VERSION") != 0.6.7 ]]; then
+            die 'Only stock Public Beta 1 can use the legacy gateway layout.'
+        fi
+        recovery_gateway=legacy
+        if [[ $layout == imported ]]; then
+            recovery_gateway="$previous/maintenance/shopcam-maintenance.caddy"
+            if [[ $(cat "$previous/VERSION") == 0.6.7 && ! -e $recovery_gateway ]]; then
+                # Stock Beta 1 can have an imported public snippet after a 0.6.x rollback.
+                recovery_gateway="$config/shopcam-maintenance.caddy"
+            fi
+            cmp -s "$recovery_gateway" "$config/shopcam-maintenance.caddy" ||
+                die 'The active gateway does not match the installed release.'
+        fi
+    fi
     case "$operation" in
         update)
             phase=21
@@ -228,17 +284,29 @@ maintenance() {
             candidate=$release
             phase=22
             enable_persistent_diagnostics || die 'Could not enable the persistent diagnostic journal.'
-            install_maintenance_gateway || die 'Could not configure the maintenance page.'
             ;;
         rollback) phase=24; candidate=$(readlink -f "$root/previous"); test -d "$candidate/units" ;;
     esac
+    if [[ $operation != backup ]]; then
+        target_gateway="$candidate/maintenance/shopcam-maintenance.caddy"
+        if [[ $(cat "$candidate/VERSION") == 0.6.7 && ! -e $target_gateway ]]; then
+            target_gateway=legacy
+        else
+            known_gateway_snippet "$target_gateway" || die 'The selected release has an unsupported maintenance gateway.'
+        fi
+    fi
     phase=23
     begin_backup_window
+    if [[ ${recovery_gateway:-} == "$config/shopcam-maintenance.caddy" ]]; then
+        gateway_recovery_copy=$(mktemp /run/voc-shopcam-gateway.XXXXXXXX)
+        install -m 0600 "$recovery_gateway" "$gateway_recovery_copy"
+        recovery_gateway=$gateway_recovery_copy
+    fi
     write_backup "$operation"
     phase=24
     if [[ $operation == backup ]]; then
         systemctl start voc-shopcam-camera.service voc-shopcam.service
-        wait_camera || die 'Backup verified, but the recorder or camera did not recover.'
+        wait_recorder || die 'Backup verified, but the recorder did not recover.'
     else
         if [[ ! -d $previous/units ]]; then
             install -d -m 0755 "$previous/units"
@@ -247,15 +315,17 @@ maintenance() {
         if [[ -f $config/ShopCam-Local-CA.cer ]]; then
             install -m 0644 "$config/ShopCam-Local-CA.cer" "$root/ShopCam-Local-CA.cer"
         fi
-        if ! switch_release "$candidate" || ! wait_camera ||
+        if ! switch_release "$candidate" || ! wait_recorder ||
+            ! install_maintenance_gateway "$target_gateway" ||
             { [[ $operation == update ]] && ! repair_local_hostname; } ||
             ! restart_release_admin; then
             systemctl stop voc-shopcam.service voc-shopcam-camera.service
-            if ! switch_release "$previous" || ! wait_camera; then
+            if ! switch_release "$previous" || ! wait_recorder ||
+                ! install_maintenance_gateway "$recovery_gateway"; then
                 phase=25
-                die 'The prior release was selected but camera recovery requires review. The backup is retained.'
+                die 'Prior release or gateway recovery requires review. The backup is retained.'
             fi
-            die 'Health check failed. The previous release and camera service are active again.'
+            die 'Activation failed. The previous release and gateway have been restored.'
         fi
         point_release "$previous" previous
     fi

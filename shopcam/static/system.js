@@ -183,6 +183,8 @@ buttons.forEach((button) => button.addEventListener("click", () => {
   $("approval-title").textContent = button.textContent;
   $("ssh-name-label").hidden = action !== "ssh_setup";
   $("ssh-name").required = action === "ssh_setup";
+  $("update-bundle-label").hidden = action !== "upload_install";
+  $("update-bundle").required = action === "upload_install";
   if (action === "ssh_setup") $("ssh-name").value = suggestedLinuxUsername;
   $("new-label").hidden = action !== "password";
   $("confirm-label").hidden = action !== "password";
@@ -214,11 +216,28 @@ $("approval-form").addEventListener("submit", async (event) => {
     }
   }
   if (action === "install" && release) Object.assign(payload, { channel: release.channel, digest: release.sha256 });
+  let bundle;
+  if (action === "upload_install") {
+    bundle = new FormData();
+    bundle.append("bundle", $("update-bundle").files[0]);
+    bundle.append("password", payload.password);
+  }
   $("approve").close();
   submitted = true;
-  statusMessage("Submitting request…");
+  statusMessage(bundle ? "Uploading the signed update. Keep this page open." : "Submitting request…");
   try {
-    const result = await send(payload);
+    let result;
+    if (bundle) {
+      const reply = await fetch("/api/system/update-upload", {
+        method: "POST", headers: { "X-ShopCam-Token": token }, body: bundle,
+        signal: AbortSignal.timeout(180000),
+      });
+      if (reply.status === 413) throw new Error("The update bundle is too large.");
+      result = await reply.json();
+      if (!reply.ok) throw new Error(result.error || "The update upload was rejected.");
+    } else {
+      result = await send(payload);
+    }
     if (result.changed) {
       location.replace("/login");
       return;

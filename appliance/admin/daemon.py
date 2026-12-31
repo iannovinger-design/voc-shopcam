@@ -12,9 +12,11 @@ import tarfile
 from tempfile import TemporaryDirectory
 import threading
 import time
+from zipfile import BadZipFile
 from urllib.request import ProxyHandler, build_opener
 
 from releases import fetch_file, release_manifest, stage_package, version
+from uploaded_release import claim_upload, unpack_verified
 from passwords import Attempts, crypt, valid_password, verify as verify_hash
 import local_access
 import network
@@ -82,10 +84,27 @@ def install_update(fields):
             remedy = "Check the installed version and system journal before retrying."
             run_installer(package / "appliance/shopcam-appliance.sh", "update")
             phase = "confirm service health"
-            health()
+            health(require_camera=False)
     except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
         LOG.warning("Update failed during %s (%s)", phase, type(error).__name__)
         raise UpdateFailure(f"Could not {phase}. {remedy}") from error
+
+
+def install_uploaded_update(fields):
+    with TemporaryDirectory(dir=STATE) as path:
+        scratch = Path(path)
+        bundle = scratch / "upload.zip"
+        message("running", "Checking the uploaded update and its signature.", "upload_install")
+        try:
+            claim_upload(fields.get("upload_id"), bundle)
+            package = unpack_verified(bundle, CONFIG, scratch, CURRENT.read_text().strip())
+        except (OSError, ValueError, BadZipFile, struct.error, tarfile.TarError, subprocess.SubprocessError) as error:
+            LOG.warning("Uploaded update verification failed (%s)", type(error).__name__)
+            raise UpdateFailure("Could not verify the uploaded update. Check the bundle, signing trust and installed version.") from error
+        idle()
+        message("running", "Update verified. Preparing the backup and installing.", "upload_install")
+        run_installer(package / "appliance/shopcam-appliance.sh", "update")
+        health(require_camera=False)
 
 
 def run(*args, **options):
@@ -99,16 +118,18 @@ def message(state, detail, action=None):
     temporary.replace(STATE / "status.json")
 
 
-def health():
+def health(*, require_camera=True):
     for _ in range(20):
         try:
             with OPENER.open("http://127.0.0.1:8765/api/status", timeout=2) as response:
-                if json.load(response).get("camera", {}).get("ready"):
+                status = json.load(response)
+                ready = status.get("camera", {}).get("ready")
+                if type(ready) is bool and isinstance(status.get("recordings"), list) and (ready or not require_camera):
                     return
         except OSError:
             pass
         time.sleep(1)
-    raise ValueError("Recorder or camera readiness did not recover.")
+    raise ValueError("Recorder or camera readiness did not recover." if require_camera else "Recorder did not recover.")
 
 
 def idle():
@@ -213,7 +234,8 @@ def operate(action, fields, config, matched):
     marker = RUNTIME / "maintenance"
     try:
         marker.touch(exist_ok=False)
-        idle()
+        if action != "upload_install":
+            idle()
         message("running", "Maintenance in progress.", action)
         completed = "Operation completed."
         if action == "network_scan":
@@ -257,6 +279,8 @@ def operate(action, fields, config, matched):
             run_installer(CURRENT.parent / "maintenance/shopcam-appliance.sh", action)
         elif action == "install":
             install_update(fields)
+        elif action == "upload_install":
+            install_uploaded_update(fields)
         message("complete", completed, action)
     except (network.NetworkError, UpdateFailure) as error:
         message("failed", str(error), action)
@@ -350,7 +374,7 @@ def handle(fields):
             manifest, _, _ = release_manifest(PACKAGE, CONFIG, fields.get("channel"), Path(path))
         return {"release": manifest, "newer": version(manifest["version"]) > installed}
     options = ("restart", "reboot", "poweroff", "password", "install")
-    options += ("enable_https", "confirm_https", "backup", "rollback", "ssh_enable", "ssh_disable", "ssh_setup",
+    options += ("enable_https", "confirm_https", "backup", "rollback", "ssh_enable", "ssh_disable", "ssh_setup", "upload_install",
                 *network.NETWORK_ACTIONS) if local else ("enroll",)
     if action not in options or fields.get("confirmed") is not True:
         raise ValueError("Unknown or unconfirmed maintenance operation.")

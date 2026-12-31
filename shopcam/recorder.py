@@ -89,6 +89,9 @@ class Recorder:
                 elapsed REAL NOT NULL DEFAULT 0, partial INTEGER NOT NULL DEFAULT 0,
                 detail TEXT, output_bytes INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS integration_access (
+                id INTEGER PRIMARY KEY CHECK(id = 1), token_hash TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS linked_slots (
                 take_id TEXT NOT NULL, slot INTEGER NOT NULL, grab_offset REAL,
@@ -97,6 +100,9 @@ class Recorder:
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            integration_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(integration_access)")}
+            if "recording_control" not in integration_columns:
+                self.db.execute("ALTER TABLE integration_access ADD COLUMN recording_control INTEGER NOT NULL DEFAULT 0")
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(recordings)")}
             additions = {"fps": "INTEGER NOT NULL DEFAULT 25", "camera_id": "TEXT NOT NULL DEFAULT 'primary'",
                          "camera_name": "TEXT", "session_id": "TEXT", "missing_slots": "INTEGER NOT NULL DEFAULT 0"}

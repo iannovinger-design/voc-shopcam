@@ -10,6 +10,26 @@ let devices = [];
 let deviceSignature;
 let cameraLocked = true;
 let preview;
+let usbProfile = {};
+let networkProfile = {};
+
+function networkSelected() {
+  return $("camera-source").value === "network";
+}
+
+function showSource() {
+  const network = networkSelected();
+  $("network-camera-fields").hidden = !network;
+  $("usb-camera-fields").hidden = network;
+  $("camera-url").required = network;
+  const profile = network ? networkProfile : usbProfile;
+  $("camera-name").value = profile.name || "";
+  $("rotation").value = profile.rotation || 0;
+  $("horizontal").checked = !!profile.horizontal;
+  $("vertical").checked = !!profile.vertical;
+  if (network) $("camera-url").value = profile.url || "";
+  enable();
+}
 
 function message(text) {
   $("message").textContent = text || "";
@@ -36,7 +56,8 @@ function updateModes(preferred = {}) {
 }
 
 function enable() {
-  $("save").disabled = busy || !loaded || (camera && (cameraLocked || !$("fps").value));
+  $("save").disabled = busy || !loaded || (camera && (cameraLocked ||
+    (networkSelected() ? !$("camera-url").value.trim() : !$("fps").value)));
   if (!camera) $("clean").disabled = busy || !loaded;
 }
 
@@ -67,10 +88,11 @@ async function update() {
         updateModes(loaded ? selectedMode() :
           { ...profile, resolution: `${profile.width}x${profile.height}` });
         if (!loaded) {
-          if ($("camera-name")) $("camera-name").value = profile.name || "";
-          $("rotation").value = profile.rotation || 0;
-          $("horizontal").checked = !!profile.horizontal;
-          $("vertical").checked = !!profile.vertical;
+          usbProfile = profile;
+          networkProfile = result.network || {};
+          $("camera-source-row").hidden = !result.network_supported;
+          $("camera-source").value = networkProfile.url ? "network" : "usb";
+          showSource();
         }
       }
       cameraLocked = result.locked;
@@ -124,11 +146,17 @@ async function change(path, body, success, reloadCamera = false) {
 $("settings-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if (camera) {
+    const common = { name: $("camera-name").value, rotation: Number($("rotation").value),
+      horizontal: $("horizontal").checked, vertical: $("vertical").checked };
+    if (networkSelected()) {
+      change(`/api/camera${cameraQuery}`, { ...common, source: "network", url: $("camera-url").value.trim() },
+        () => "Network camera settings applied.", true);
+      return;
+    }
     const { format, resolution, fps } = selectedMode();
     const [width, height] = resolution.split("x").map(Number);
-    change(`/api/camera${cameraQuery}`, { ...($("camera-name") && { name: $("camera-name").value }), device: $("device").value, format, width, height, fps,
-      rotation: Number($("rotation").value), horizontal: $("horizontal").checked,
-      vertical: $("vertical").checked }, () => "Camera settings applied.", true);
+    change(`/api/camera${cameraQuery}`, { ...common, source: "usb", device: $("device").value, format, width, height, fps },
+      () => "Camera settings applied.", true);
   } else {
     const retention = Number($("retention").value);
     if (retention > 0 && !confirm(`Automatically delete completed recordings older than ${retention} days?`)) return;
@@ -138,6 +166,8 @@ $("settings-form").addEventListener("submit", (event) => {
 });
 
 if (camera) {
+  $("camera-source").addEventListener("change", showSource);
+  $("camera-url").addEventListener("input", enable);
   for (const id of ["device", "format", "resolution"]) {
     $(id).addEventListener("change", () => updateModes(selectedMode()));
   }

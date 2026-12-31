@@ -10,3 +10,22 @@ handle @shopcam_backup {
     header X-ShopCam-Maintenance "1"
     respond "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><meta http-equiv=\"refresh\" content=\"3;url=/system\"><title>Maintenance in progress | ShopCam</title></head><body><main><h1>Maintenance in progress</h1><p>ShopCam is saving or verifying a backup. Large recording libraries can take several minutes.</p><p>This page checks automatically. Leave the Raspberry Pi powered on.</p></main></body></html>" 503
 }
+
+# Only the authenticated read-only integration route receives Authorization.
+@shopcam_integration_status {
+    method GET
+    path /api/integration/status /api/integration/preview.jpg
+}
+reverse_proxy @shopcam_integration_status 127.0.0.1:8765 {
+    header_up Host 127.0.0.1:8765
+    header_up X-ShopCam-Origin {scheme}://{host}
+}
+
+@shopcam_integration_control {
+    method POST
+    path /api/integration/recordings/start /api/integration/recordings/stop
+}
+reverse_proxy @shopcam_integration_control 127.0.0.1:8765 {
+    header_up Host 127.0.0.1:8765
+    header_up X-ShopCam-Origin {scheme}://{host}
+}
