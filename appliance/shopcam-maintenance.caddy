@@ -11,6 +11,21 @@ handle @shopcam_backup {
     respond "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><meta http-equiv=\"refresh\" content=\"3;url=/system\"><title>Maintenance in progress | ShopCam</title></head><body><main><h1>Maintenance in progress</h1><p>ShopCam is saving or verifying a backup. Large recording libraries can take several minutes.</p><p>This page checks automatically. Leave the Raspberry Pi powered on.</p></main></body></html>" 503
 }
 
+# Stream only the exact camera routes without full response buffering.
+@shopcam_shared_stream {
+    method GET HEAD
+    path /camera/primary/stream.mjpg /camera/secondary/stream.mjpg
+}
+reverse_proxy @shopcam_shared_stream 127.0.0.1:8765 {
+    header_up Host 127.0.0.1:8765
+    header_up X-ShopCam-Origin {scheme}://{host}
+    header_up -Authorization
+    flush_interval 100ms
+    transport http {
+        read_timeout 10s
+    }
+}
+
 # Only the authenticated read-only integration route receives Authorization.
 @shopcam_integration_status {
     method GET

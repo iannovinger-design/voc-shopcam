@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/shopcam.css">
   <script defer src="/static/feedback.js"></script>
   <script defer src="/static/system.js"></script>
-  {% if local_install %}<script defer src="/static/integrations.js"></script>{% endif %}
+  {% if local_install %}<script defer src="/static/integrations.js"></script><script defer src="/static/camera-sharing.js"></script>{% endif %}
 </head>
 <body>
   <header class="site-header"><div class="shell header-inner">
@@ -61,6 +61,22 @@
           {% endif %}
         </section>
         {% if local_install %}
+        <section class="panel settings-body">
+          <h2>LAN camera sharing</h2>
+          <label><input id="camera-sharing-enabled" type="checkbox"{% if camera_sharing %} checked{% endif %}> Share cameras on the local network</label>
+          <p>Anyone who can reach these URLs can view the cameras without signing in. Do not expose them to the internet.</p>
+          {% for lane in shared_lanes %}
+          {% for kind, filename in (("MJPEG stream", "stream.mjpg"), ("JPEG snapshot", "snapshot.jpg")) %}
+          {% set field = "camera-url-" ~ lane ~ "-" ~ loop.index %}
+          <label for="{{ field }}">{{ lane|capitalize }} {{ kind }}</label>
+          <div class="row-actions">
+            <input id="{{ field }}" type="text" value="/camera/{{ lane }}/{{ filename }}" readonly>
+            <button type="button" data-copy-camera-url="{{ field }}">Copy URL</button>
+          </div>
+          {% endfor %}
+          {% endfor %}
+          <p id="camera-sharing-feedback" role="status"></p>
+        </section>
         <section class="panel settings-body" id="integrations">
           <h2>Integrations</h2>
           <p id="integration-state" role="status">{{ "Enabled" if integration_enabled else "Disabled" }}</p>
