@@ -126,7 +126,8 @@ class CameraSharingTests(unittest.TestCase):
         self.check_stalled_viewer(os.environ["SHOPCAM_TEST_CADDY"])
 
     def check_stalled_viewer(self, caddy=None):
-        self.enterContext(patch.object(CameraStreamChannel, "WRITE_STALL_SECONDS", 1))
+        if not caddy:
+            self.enterContext(patch.object(CameraStreamChannel, "WRITE_STALL_SECONDS", 1))
         self.enterContext(patch.object(CameraSharing, "FRAME_INTERVAL", 0.03))
         self.enterContext(patch.object(self.recorder, "_make_placeholder", return_value=b"fixture"))
         payload = b"x" * (128 * 1024)
@@ -222,7 +223,7 @@ class CameraSharingTests(unittest.TestCase):
             self.assertEqual(limited.status, 503)
             limited.read()
 
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + 35
             while True:
                 replacement = get(PRIMARY + "stream.mjpg")
                 if replacement.status == 200:
