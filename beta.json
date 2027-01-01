@@ -1,1 +1,1 @@
-{"version":"0.7.0","channel":"beta","sha256":"ec8bb5de20e4c5c77e27065eadc7cef968f5210db0abe4a8d4bc81d8ff8177f6","size":1923641,"notes":"ShopCam Public Beta 3 qualification candidate."}
+{"version":"0.7.4","channel":"beta","sha256":"92edbd7dfa9abea254966552f670f3cf735122d5a59364c95319a75265a00508","size":1925979,"notes":"LAN camera sharing with MJPEG streams and JPEG snapshots."}
