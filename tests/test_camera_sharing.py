@@ -102,7 +102,9 @@ class CameraSharingTests(unittest.TestCase):
     def test_viewer_limit_preserves_admin_and_releases_slots(self):
         with self.client.get(PRIMARY + "stream.mjpg", headers=PROXY, buffered=False):
             with self.client.get(SECONDARY + "stream.mjpg", headers=PROXY, buffered=False):
-                self.assertEqual(self.client.get(PRIMARY + "stream.mjpg", headers=PROXY).status_code, 503)
+                refused = self.client.get(PRIMARY + "stream.mjpg", headers=PROXY)
+                self.assertEqual(refused.status_code, 503)
+                self.assertIn(b"Both live stream slots are in use.", refused.data)
                 self.assertEqual(self.client.head(PRIMARY + "stream.mjpg", headers=PROXY).status_code, 200)
                 self.assertEqual(self.browser.get("/system", headers=PROXY).status_code, 200)
         with self.client.get(PRIMARY + "stream.mjpg", headers=PROXY, buffered=False) as stream:
@@ -114,7 +116,9 @@ class CameraSharingTests(unittest.TestCase):
         self.assertEqual(self.client.get(PRIMARY + "snapshot.jpg").status_code, 404)
         self.feed.current.return_value = (None, "Stale")
         self.assertEqual(self.client.get(PRIMARY + "snapshot.jpg", headers=PROXY).status_code, 503)
-        self.assertEqual(self.client.get(PRIMARY + "stream.mjpg", headers=PROXY).status_code, 503)
+        unavailable = self.client.get(PRIMARY + "stream.mjpg", headers=PROXY)
+        self.assertEqual(unavailable.status_code, 503)
+        self.assertNotIn(b"Both live stream slots are in use.", unavailable.data)
         web.SETUP.touch()
         self.assertEqual(self.client.get(PRIMARY + "snapshot.jpg", headers=PROXY).status_code, 404)
 

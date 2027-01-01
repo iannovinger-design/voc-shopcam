@@ -19,7 +19,7 @@ from waitress import serve
 
 from .camera import CameraFeed, SyntheticCamera, UstreamerCamera
 from .camera_settings import CameraSettings, SECONDARY_DIR, SECONDARY_HEALTH, read_json
-from .camera_sharing import CameraSharing, create_camera_server
+from .camera_sharing import CameraSharing, ViewerLimitReached, create_camera_server
 from .local_sessions import Sessions
 from .network_mjpeg import CameraSource
 from .recorder import FPS, INTERVALS, PLAYBACK_RATES, OperationError, Recorder
@@ -686,9 +686,12 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
         content_type = "multipart/x-mixed-replace; boundary=shopcam"
         if request.method == "HEAD":
             return Response(content_type=content_type)
-        closed = sharing.acquire()
+        try:
+            closed = sharing.acquire()
+        except ViewerLimitReached:
+            abort(503, description="Both live stream slots are in use. Close another live stream and try again.")
         if closed is None:
-            abort(503)
+            abort(404)
         response = Response(sharing.frames(camera, closed), content_type=content_type)
         response.call_on_close(sharing.release)
         return response

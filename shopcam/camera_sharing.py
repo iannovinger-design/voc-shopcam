@@ -44,6 +44,10 @@ def create_camera_server(app, **settings):
     return server
 
 
+class ViewerLimitReached(Exception):
+    pass
+
+
 class CameraSharing:
     # Waitress has six workers. Keep at least four available for short requests.
     VIEWERS = 2
@@ -74,8 +78,10 @@ class CameraSharing:
 
     def acquire(self):
         with self.lock:
-            if self.closed.is_set() or self.viewers >= self.VIEWERS:
+            if self.closed.is_set():
                 return None
+            if self.viewers >= self.VIEWERS:
+                raise ViewerLimitReached
             self.viewers += 1
             return self.closed
 
