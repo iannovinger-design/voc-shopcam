@@ -328,6 +328,10 @@ class Recorder:
                         (json.dumps(settings),))
         self.settings = settings
 
+    def set_camera_sharing(self, enabled):
+        with self.db:
+            self._save_settings({"camera_sharing": enabled})
+
     def storage_settings(self, reserve_mib, cleanup_frames, retention_days):
         if (type(reserve_mib) is not int or not 128 <= reserve_mib <= 32768
                 or type(cleanup_frames) is not bool or type(retention_days) is not int or not 0 <= retention_days <= 365):

@@ -19,6 +19,7 @@ from waitress import serve
 
 from .camera import CameraFeed, SyntheticCamera, UstreamerCamera
 from .camera_settings import CameraSettings, SECONDARY_DIR, SECONDARY_HEALTH, read_json
+from .camera_sharing import CameraSharing, ViewerLimitReached, create_camera_server
 from .local_sessions import Sessions
 from .network_mjpeg import CameraSource
 from .recorder import FPS, INTERVALS, PLAYBACK_RATES, OperationError, Recorder
@@ -59,6 +60,7 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
     system = SystemStatus(release["version"])
     sessions = Sessions()
     upload_lock = threading.Lock()
+    sharing = CameraSharing(recorder.settings.get("camera_sharing", True))
 
     def enrollment_open():
         return SETUP.is_file() and not os.path.lexists(LOCAL_ACCOUNT)
@@ -139,6 +141,15 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
 
     @app.before_request
     def protect_writes():
+        if request.endpoint in ("shared_snapshot", "shared_stream") and request.method in ("GET", "HEAD"):
+            origin = request.headers.get("X-ShopCam-Origin", "")
+            if not LOCAL_INSTALL.is_file() or SETUP.is_file() or not origin:
+                abort(404)
+            mode = transport()
+            if (origin.startswith("https://") and mode == "http"
+                    or origin.startswith("http://") and mode == "https"):
+                abort(403)
+            return None
         if (request.endpoint, request.method) in (
                 ("integration_status", "GET"), ("integration_preview", "GET"),
                 ("integration_start", "POST"), ("integration_stop", "POST")):
@@ -196,6 +207,9 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
             access = integration_access()
         return render_template("system.html", token=page_token(), integration_enabled=access is not None,
                                integration_control=bool(access and access["recording_control"]),
+                               camera_sharing=sharing.enabled,
+                               shared_lanes=[lane for lane in recorder.cameras if lane == "primary"
+                                             or (secondary_settings and secondary_settings.configured())],
                                transport=transport() if LOCAL_INSTALL.is_file() else "")
 
     @app.get("/api/integration/status")
@@ -636,6 +650,52 @@ def create_app(recorder, camera_settings=None, public_ca=None, *, secondary_sett
             return jsonify(error=error), 503
         return Response(frame.jpeg, mimetype="image/jpeg", headers={"X-Frame-Sequence": str(frame.sequence)})
 
+    @app.post("/api/system/camera-sharing")
+    def set_camera_sharing():
+        if not LOCAL_INSTALL.is_file() or SETUP.is_file():
+            abort(404)
+        enabled = payload().get("enabled")
+        if type(enabled) is not bool:
+            abort(400)
+        with recorder.lock:
+            recorder.set_camera_sharing(enabled)
+            sharing.enable(enabled)
+        return jsonify(enabled=enabled)
+
+    def shared_camera(lane):
+        if (not sharing.enabled or lane not in ("primary", "secondary")
+                or lane not in recorder.cameras
+                or (lane == "secondary" and secondary_settings and not secondary_settings.configured())):
+            abort(404)
+        camera = recorder.cameras[lane]
+        frame, _ = camera.current()
+        if frame is None or len(frame.jpeg) > sharing.FRAME_LIMIT:
+            abort(503)
+        return camera, frame
+
+    @app.get("/camera/<lane>/snapshot.jpg")
+    def shared_snapshot(lane):
+        _, frame = shared_camera(lane)
+        if request.method != "HEAD" and not sharing.spend(sharing.closed, len(frame.jpeg)):
+            abort(429)
+        return Response(frame.jpeg, mimetype="image/jpeg")
+
+    @app.get("/camera/<lane>/stream.mjpg")
+    def shared_stream(lane):
+        camera, _ = shared_camera(lane)
+        content_type = "multipart/x-mixed-replace; boundary=shopcam"
+        if request.method == "HEAD":
+            return Response(content_type=content_type)
+        try:
+            closed = sharing.acquire()
+        except ViewerLimitReached:
+            abort(503, description="Both live stream slots are in use. Close another live stream and try again.")
+        if closed is None:
+            abort(404)
+        response = Response(sharing.frames(camera, closed), content_type=content_type)
+        response.call_on_close(sharing.release)
+        return response
+
     @app.get("/api/preview.jpg")
     def preview():
         return cached_preview(camera_id())
@@ -836,7 +896,8 @@ def main():
     recorder.start()
     try:
         serve(create_app(recorder, camera_settings, args.public_ca, secondary_settings=secondary_settings),
-              host="127.0.0.1", port=args.port, threads=6)
+              host="127.0.0.1", port=args.port, threads=6,
+              outbuf_high_watermark=2 * 1024 * 1024, _server=create_camera_server)
     finally:
         recorder.close()
 

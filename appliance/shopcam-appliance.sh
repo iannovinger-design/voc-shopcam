@@ -138,7 +138,8 @@ known_gateway_snippet() {
     case "${digest%% *}" in
         c458d19c22106b8cc6f58fbc0dd5d1c4c5f591d326e25778a1ed45115cab4048|\
         9e00cee5583842ac0fe7abcd0c23673332f516c8b044a8bace6259f8ab826a65|\
-        4a49542f83ce0bf83c2410e3a6501a8e896804afc7c3d83be1b145089a67f6a6) return 0 ;;
+        4a49542f83ce0bf83c2410e3a6501a8e896804afc7c3d83be1b145089a67f6a6|\
+        7a3dcaf293c133e4f9ed0015cf66334fa0e95d482e90f1a4f8ae4cfed6cf0313) return 0 ;;
         *) return 1 ;;
     esac
 }
